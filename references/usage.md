@@ -1,85 +1,71 @@
-# 使用与维护说明
+# 调用、验收与维护
 
-## 用途与触发范围
+版本 0.2.0。复制整个目录，保留 scripts 下所有模块。安装到 Agent 的 Skill 扫描目录，或明确指定 SKILL.md 的实际路径。平台挂载于 `/skills/weekly-skill`。Python 3.8+ 标准库，无须安装第三方包或提供密钥。本次在 Python 3.12.14 上测试。所有命令中的路径须替换成真实绝对路径，参数含空格须加引号。以下用 `$S` 指安装目录，`$I`、`$W`、`$O` 分别代表输入、工作、输出目录。Linux 可用下列设置，PowerShell 用等价变量赋值并按实际 Python 路径执行。
 
-本 Skill 用于从实际稿件和文献库完成引用插入、编号同步、去重、格式转换、来源核验及正文—文献一致性检查，并交付可编辑成品和证据链。普通语法润色、没有引用管理需求的写作不触发本 Skill。只有文献库而无稿件的独立格式转换仍应触发，但只执行格式转换及必要的身份核验，其余动作在有依据时标记 `not_applicable`。
+```bash
+S=/skills/weekly-skill
+I=/input
+W=/app/work
+O=/app/output
+```
 
-## 依赖与安装
+## 选择任务
 
-- Skill 本体：安装到 Agent 的 Skill 扫描目录。评测平台使用 `/skills/weekly-skill`。
-- 辅助脚本：Python 3.8+，标准库即可运行，无第三方包和网络依赖；本次合成回归使用 Python 3.12.14。
-- 实际案例：由调用环境提供 `/input/case.json`、当案 `task.md`、稿件、文献库和可能的 PDF。
-- 可选外部工具：PDF 文本提取/OCR、Office 或 LaTeX 渲染、DOI/数据库检索。是否可用须在实际环境检查；不可用不会阻止本地盘点，但相应外部核验和预览必须标为未完成。
+- 要求审计、校对引用、定位支撑论断的原文时，先盘点再读原文。只审计则不改稿。普通语法润色不触发。
+- 单独转换文献库时只给 `--library`。改稿时先读取 case.json、task.md 和全部实际材料，按合同交付可编辑文件、来源、差异与不确定性。非平台使用时按用户指定目录和文件名操作。无 case 文件时如需机器校验，可在 work 生成本地 case，字段示例见 example.md。
+- 使用新路径保存产物。失败时可能仍有上次运行的旧文件，按退出码、当前摘要及状态判定，不可直接复用。不要修改或覆盖原始材料。
 
-不需要 API key，不访问作者个人文件，不修改 `/input`。运行时中间文件放 `/app/work`，最终文件放 `/app/output`。
+## 盘点与重编号
 
-## 一次完整调用
+```bash
+python "$S/scripts/citation_tool.py" inspect --manuscript "$I/paper.md" --library "$I/library.bib" --out "$W/initial.json"
+python "$S/scripts/citation_tool.py" remap --manuscript "$I/paper.md" --library "$I/library.bib" --mapping auto --out "$O/revised.md" --report "$O/changes.json"
+python "$S/scripts/citation_tool.py" inspect --manuscript "$O/revised.md" --library "$I/library.bib" --out "$W/final.json"
+```
 
-1. 向 Agent 提供稿件、文献库、目标规范及版本、允许修改范围和输出合同，并明确要求使用 `reference-citation-manager`。
-2. Agent 读取当案材料，保存输入快照并生成初始盘点。对支持的 UTF-8 文本，可直接运行：
+1. 核对 counts、issues、exclusions、引用位置、候选、冲突和未知使用状态。多个库和稿件重复传参。数字条目须位于明确的参考文献标题后，用方括号、点号、顿号或右括号标注。默认检查首次出现及文末升序。非数字任务用 `--style other`，普通作者年份和脚注另行复核。
+2. 脚本按完整题名及可核对的 DOI 或首作者和年份确认数字身份，证据不足则退回人工。重复键、中文译名、简称和截断题名先逐条对照。别用库的导出次序代替原号。候选只提供建议。大组按记录 ID 汇总，同一首作者同年组超过 100 条跳过模糊比较，0.96 仅为候选阈值，不能作为合并证据。
+3. `remap` 使用原文件所有数字引用和文末标签建立映射。单一明确列表会按完整条目排序，保留行末。支持简单围栏、行内代码、常见公式、链接和引文宏的定位符保护。遇到复杂嵌套、混合结构、数组、文末附加文字，必须复核范围和成品，必要时用源格式工具。未标记的英文标识符紧邻数字方括号会进入人工复核。
+4. 优先使用 `--mapping auto --library ...`，按首次出现建立新号并逐点核对重排前后记录。显式表可替换 auto，推荐 `{"input_sha256":"原稿摘要","mapping":{"1":2,"2":1}}`。不含摘要的旧式表仅用于已另行核实的输入。旧映射不能重复应用于改后稿。复跑 auto 到新路径验证成稿字节相同。
+5. 多对一需在显式表增加 `"merges":{"1":{"keep_old":2,"reason":"已核实的具体证据"}}`，键为目标号，保留旧号必须映射到它。若对应不同库记录，决定内还要有 evidence 和 reviewed_record_ids，列明证据与组内全部 R 编号。强标识冲突时先核实、修正并保存差异。保留原始和最终库，逐项核对冲突并另行归并库字段。未带库的 remap 只提供文本草稿，缺少归并决定时保留各条并标 partial，禁止当成最终稿。解析不清时不要去掉库参数绕过检查。
+6. 正文外的图表注、脚注和附录都要登记。多稿共享全局列表时按任务顺序组合正文并保留统一末表。每章有独立且位于章末的列表时，先 `inspect --chapter-local`，再用以下命令。跨章同一记录出现书目正文差异时先统一有依据的字段。仅适用于允许合成一个 UTF-8 文稿的任务。
 
-   ```bash
-   python /skills/weekly-skill/scripts/citation_tool.py inspect --manuscript /app/work/manuscript.md --library /app/work/library.bib --out /app/work/audit.json
-   ```
+```bash
+python "$S/scripts/citation_tool.py" join --manuscript "$I/a.md" --manuscript "$I/b.md" --library "$I/library.bib" --out "$O/joined.md" --report "$O/join.json"
+```
 
-   多个稿件或文献库通过重复 `--manuscript`、`--library` 传入。多稿件按命令行顺序确定引用锚点。数字引用只通过文末标签中的唯一规范题名匹配解析，不假定文献库导出顺序；多文献库或重复题名造成歧义时必须人工建立身份映射。
-3. Agent 阅读任务和来源，完成六类动作。去重候选必须人工/模型审阅证据后决策；数字重排使用完整映射并同步所有位置。
-4. 对需要显式数字映射的 UTF-8 文本，可运行：
+## 纯库、转换及异常恢复
 
-   ```bash
-   python /skills/weekly-skill/scripts/citation_tool.py remap --manuscript /app/work/manuscript.md --mapping /app/work/number_map.json --out /app/work/remapped.md --report /app/work/remap_report.json
-   ```
+```bash
+python "$S/scripts/citation_tool.py" inspect --library "$I/library.bib" --out "$W/catalog.json"
+python "$S/scripts/citation_tool.py" convert --library "$I/library.bib" --out "$O/library.json" --report "$O/fields.json"
+```
 
-   映射示例为 `{"mapping": {"1": 2, "2": 1}}`。输入和输出同路径时脚本拒绝运行。映射未覆盖识别到的数字时也会失败，避免静默漏改。
-5. Agent 重建并核对最终文献表，保存修订稿、结构化文献库、论断—来源映射和修改日志，再次运行盘点及语义复核。
-6. 按当案原 `output_contract` 写 `/app/output/result.json`，包含一致的 `case_id`、真实状态、主结果、来源、不确定性和修改记录。实际成品先于引用它的 JSON 保存，并在合同已有字段中列出证据文件。随后运行：
-   ```bash
-   python /skills/weekly-skill/scripts/check_result.py --case /input/case.json --result /app/output/result.json --output-dir /app/output --report /app/output/contract_check.json
-   ```
-   非零状态表示已识别规则未通过；警告和自然语言要求仍需人工复核。
+- 可读 UTF-8 BibTeX、RIS、EndNote XML、CSL 风格及常见数组或键值 JSON。部分 CNKI 导出的 RefWorks 标签 RT、A1、T1、JF、YR、VO、IS、SP、DO 以及 %0、%A、%T 等标记可读。其他编码先显式转码并保留原始快照。BibTeX 支持先定义的字符串及拼接，不执行 TeX。坏条目会列位置，能恢复的记录另存部分盘点。空库或全失败返回非零，部分可读须看 status 与 issues，隔离错误再处理。
+- 导出支持 .json、.bib、.ris、.xml。报告保留原记录、字段状态和 ID 对照，重点核对类型、作者顺序、年份、刊名、卷期、页码、文章号、出版者、DOI、URL、PMID 和 arXiv。可加 `--expected expected.json`，由原始材料独立整理全体输入键及需核验的字段，例如 `{"a":{"title":"Alpha","year":"2024","authors":["Li, Ann"]}}`。字段不一致、重复键或读入错误时不发布新库。
+- 输出是常见字段的交换文件。JSON 中无法从姓名文本可靠分拆的作者按 literal 保存。附加摘要、注释、特殊类型、精确日期、大小写保护和软件专有字段要结合原件及报告检查。不可将通过内部回读等同于第三方软件已验证。目标软件要求特殊格式时另做导入验证。排版和转换分开验收。
 
-## 输入与输出
+## 证据和合同
 
-### 脚本直接支持
+```bash
+python "$S/scripts/evidence.py" --case "$I/case.json" --audit "$W/final.json" --out "$W/template.json"
+```
 
-- 稿件：UTF-8 Markdown/纯文本中的 `[1]`、数字共引和范围、Pandoc `[@key]`、LaTeX `\cite{key}`；能识别明确参考文献区域内的常见数字条目标签和围栏代码块。
-- 文献库：BibTeX、RIS、EndNote XML、CSL 风格或常见记录数组/映射 JSON。
-- 输出：审计 JSON、显式映射后的文本和逐行修改报告。
+先读原文，按 method.md 将模板填写为 `$O/citation_map.json`。其中 claims 独立登记逐句应查配对，checks 逐条给出核验结果，source_checks 单独核查身份和元数据。仅做局部任务时不强制提交整套证据模板。先保存实际文件再列入结果，严格沿用合同规定的字段。
 
-### 需要 Agent 或外部工具处理
+```bash
+python "$S/scripts/check_result.py" --case "$I/case.json" --result "$O/result.json" --output-dir "$O" --report "$O/contract_check.json" --audit "$W/final.json" --evidence "$O/citation_map.json"
+```
 
-- DOCX/Office 域、复杂 LaTeX 宏、脚注系统、著者—出版年消歧、扫描 PDF/OCR、跨章节复杂结构；
-- 论断级语义支持、版本关系裁决、冲突字段选择、目标规范排版和文献表物理重排；
-- Office/幻灯片/图示的真实 PDF/PNG 预览。
+- 无逐对核验任务可同时省略最后两项。检查器验证常见字段、嵌套类型、枚举、长度和数量等约束；未实现的规则有警告，仍需人工检查自然语言及合同特有约束。非零返回须复核错误。路径检查按角色进行，输出文件必须在 output 内，来源允许在输入目录。
+- 输出摘要需列出范围、异常、尚未裁决的 ID、证据与修改位置。不能把不支持、不可核验和缺少材料混作一类。查看独立报告，复核最终稿及文献库，而非只看退出码。
 
-脚本审计无问题不表示引用语义正确。数字样式的方括号也可能出现在数学、数组或其他非引用文本中，故 `remap` 后必须检查逐行差异。当前脚本不自动联网、不自动合并、不自动补字段，也不宣称完成这些工作。
+## 富文本和其他格式
 
-## 异常与降级
+- DOCX 先保留原件，分别清点正文、表格、脚注、尾注、页眉页脚、图注及域。以段落文本与 run 偏移对照变更，保留样式、超链接、书签和上标。遇到文献管理器域用对应工具更新，未能刷新域时报告限制。以实际打开的渲染稿核对分页、目录和引用位置。
+- PDF 实际提取文本并按页分隔，扫描页再 OCR，记录 PDF 页序、印刷页码和识别不确定性，核查数字和限定语原图。复杂 LaTeX 交给原工具编译复查。若平台所需工具缺失，明确记录无法完成的部分。
+- Office 文件保存后用真实渲染工具生成 PDF/PNG 并逐页检查。校验时加 `--previews 清单.json`。清单是数组，每项含 source、source_sha256、renderer、pages、previews（整份 PDF 或逐页 PNG 的路径数组）、checked_pages（从 1 起的已检页号数组）、failed_pages。相对路径按输出目录解析。检查器只能验证清单、源哈希和基本文件结构，视觉结果由 Agent 实际核查。
 
-| 情况 | 处置 |
-|---|---|
-| 文献字段缺失 | 保留缺失状态，不猜测；必要时列人工确认项 |
-| DOI 语法错误 | 报告具体记录；不等同于文献不存在 |
-| 网络或 DOI 解析失败 | 记录实际失败，降级为本地核验，不声称已联网确认 |
-| 候选歧义或版本关系不清 | `needs_review`，保留独立记录及冲突 |
-| 数字映射不完整 | 脚本以非零状态退出，不保存看似成功的结果 |
-| 文献库格式不支持或文件损坏 | 报告具体文件与解析错误；可恢复部分单独交付 |
-| 稿件格式不支持 | 不输出空稿冒充成功；说明替代格式及保真限制 |
-| 原始材料缺失 | `material_missing`，与无法核验和运行失败分开记录 |
-| 预算不足 | 先保留有效部分成品、合同 JSON 和限制，再做低优先级润色 |
+## 维护与许可
 
-## 可复用资源与维护
-
-- `SKILL.md`：任务编排、六动作完成标准和输出约束；
-- `scripts/citation_tool.py`：可独立调用的只读盘点和显式编号映射工具；
-- `scripts/check_result.py`：检查 `case_id`、机器可读输出合同和声明产物路径；
-- `references/method.md`：去重、编号、字段、格式、来源和证据规则；
-- `references/example.md`：合成最小示例，不是正式案例结果。
-
-维护时应使用真实失败稿和同一文献库做前后对照，记录可复现输入、实际工具版本、错误类型、人工确认数和修改结果；不要虚构增益分数。新增解析器须测试缺失字段、损坏输入、重复键、多对一合并和重复运行。
-
-GitHub 仓库见 [product-arena-03-429cc14d](https://github.com/bistusuhe/product-arena-03-429cc14d)。
-
-维护者占位符：`YOUR_NAME <YOUR_EMAIL@example.com>`
-
-当前版本：`0.1.0`。许可与第三方资源：脚本和方法为本 Skill 自带文本；无随附第三方库。发布前由维护者补充实际许可证、仓库与维护信息。
+运行 `python -B -m unittest discover -s tests` 复查常见失效模式。复用或反馈请联系[提交仓库维护者](https://github.com/bistusuhe/product-arena-03-429cc14d)。本包只含项目文本和标准库脚本。仓库未附独立开源许可证，本版不代权利人授予新的许可。实际使用及分发以权利人授权为准。

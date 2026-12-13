@@ -7,7 +7,10 @@ Standard library only; no input files are modified.
 
 import argparse
 import json
-import os
+import operator
+import re
+import zipfile
+import xml.etree.ElementTree as ET
 import sys
 from pathlib import Path
 
@@ -15,32 +18,17 @@ from pathlib import Path
 TYPE_NAMES = {"object", "array", "string", "number", "integer", "boolean", "null"}
 PATH_LIST_KEYS = {"primary_artifacts", "artifacts", "output_files", "files"}
 PATH_VALUE_KEYS = {"path", "file_path", "artifact_path", "output_path"}
-ARTIFACT_SUFFIXES = {
-    ".json", ".md", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".docx",
-    ".pptx", ".bib", ".bibtex", ".ris", ".xml", ".tex", ".html", ".csv",
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ref_core import load_json as read_json, same_path, write_json, sha256_file, read_text
+
+SCHEMA_KEYS = {
+    "type","required","properties","enum","const","additionalProperties","items",
+    "minItems","maxItems","minLength","maxLength","minProperties","maxProperties",
+    "minimum","maximum","exclusiveMinimum","exclusiveMaximum","uniqueItems","pattern",
+    "description","title","default","examples","$schema","$id","$comment",
 }
-
-
-def same_path(first, second):
-    if Path(first).resolve() == Path(second).resolve():
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
-
-
-def read_json(path):
-    def no_duplicates(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON key: " + key)
-            result[key] = value
-        return result
-
-    with open(path, "r", encoding="utf-8-sig") as handle:
-        return json.load(handle, object_pairs_hook=no_duplicates)
 
 
 def type_matches(value, expected):
@@ -56,7 +44,7 @@ def type_matches(value, expected):
         "array": lambda: isinstance(value, list),
         "string": lambda: isinstance(value, str),
         "number": lambda: isinstance(value, (int, float)) and not isinstance(value, bool),
-        "integer": lambda: isinstance(value, int) and not isinstance(value, bool),
+        "integer": lambda: type(value) is int or (type(value) is float and value.is_integer()),
         "boolean": lambda: isinstance(value, bool),
         "null": lambda: value is None,
     }
@@ -72,9 +60,41 @@ def select_result_contract(contract):
     return contract, None
 
 
+def json_equal(a, b):
+    if type(a) in (int, float) and type(b) in (int, float):
+        return a == b
+    return json.dumps(a,sort_keys=True) == json.dumps(b,sort_keys=True)
+
+
 def validate_schema(schema, value, path, errors, warnings):
-    if not isinstance(schema, dict):
+    if isinstance(schema, bool):
+        if not schema:
+            errors.append(dict(path=path, error="forbidden_by_schema"))
         return
+    if not isinstance(schema, dict):
+        warnings.append(dict(path=path, warning="unrecognized_schema_requires_review"))
+        return
+    unknown_keys = sorted(set(schema)-SCHEMA_KEYS)
+    if unknown_keys:
+        warnings.append(dict(path=path, warning="unvalidated_contract_keys_require_manual_check", keys=unknown_keys))
+    if "const" in schema and not json_equal(value, schema["const"]):
+        errors.append(dict(path=path, error="const_mismatch"))
+    if isinstance(value, (str, list, dict)):
+        suffix = "Length" if isinstance(value, str) else "Items" if isinstance(value, list) else "Properties"
+        for prefix, failed in [("min", len(value) < schema.get("min"+suffix,0)),
+                               ("max", len(value) > schema.get("max"+suffix,len(value)))]:
+            if failed:
+                errors.append(dict(path=path, error=prefix+suffix, actual=len(value)))
+    if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
+        errors.append(dict(path=path, error="pattern_mismatch"))
+    if isinstance(value, list) and schema.get("uniqueItems"):
+        if len(set(json.dumps(x, sort_keys=True) for x in value)) != len(value):
+            errors.append(dict(path=path, error="duplicate_array_item"))
+    if type(value) in (float, int):
+        for key, test in (("minimum", operator.lt), ("maximum", operator.gt),
+                          ("exclusiveMinimum", operator.le), ("exclusiveMaximum", operator.ge)):
+            if key in schema and test(value, schema[key]):
+                errors.append(dict(path=path, error=key))
     expected_type = schema.get("type")
     if expected_type is not None:
         known = expected_type if isinstance(expected_type, list) else [expected_type]
@@ -84,7 +104,7 @@ def validate_schema(schema, value, path, errors, warnings):
         elif not type_matches(value, expected_type):
             errors.append({"path": path, "error": "type_mismatch", "expected": expected_type, "actual": type(value).__name__})
             return
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(json_equal(value, v) for v in schema["enum"]):
         errors.append({"path": path, "error": "enum_mismatch", "allowed": schema["enum"], "actual": value})
     if isinstance(value, dict):
         for key in schema.get("required", []):
@@ -99,6 +119,9 @@ def validate_schema(schema, value, path, errors, warnings):
             for key in value:
                 if key not in properties:
                     errors.append({"path": path + "." + key, "error": "additional_field_forbidden"})
+        if isinstance(schema.get("additionalProperties"), dict):
+            for key in set(value)-set(properties):
+                validate_schema(schema["additionalProperties"], value[key], path+"."+key, errors, warnings)
     if isinstance(value, list) and "items" in schema:
         for index, item in enumerate(value):
             validate_schema(schema["items"], item, "%s[%d]" % (path, index), errors, warnings)
@@ -137,8 +160,10 @@ def validate_fields(fields, result, path, errors, warnings):
                 errors.append({"path": path + "." + name, "error": "missing_required_field"})
             continue
         if isinstance(spec, dict):
-            if "type" in spec or "properties" in spec or "items" in spec or "enum" in spec:
-                validate_schema(spec, result[name], path + "." + name, errors, warnings)
+            sub = {k:v for k,v in spec.items() if k not in {"name","key","id","optional","fields"}}
+            if isinstance(sub.get("required"), bool):
+                sub.pop("required")
+            validate_schema(sub, result[name], path+"."+name, errors, warnings)
             if isinstance(spec.get("fields"), (list, dict)):
                 if not isinstance(result[name], dict):
                     errors.append({"path": path + "." + name, "error": "type_mismatch", "expected": "object"})
@@ -146,7 +171,9 @@ def validate_fields(fields, result, path, errors, warnings):
                     validate_fields(spec["fields"], result[name], path + "." + name, errors, warnings)
         elif isinstance(spec, str) and spec.strip().lower() in TYPE_NAMES:
             validate_schema({"type": spec}, result[name], path + "." + name, errors, warnings)
-        elif isinstance(spec, str):
+        elif spec == name and name == "status":
+            warnings.append(dict(path=path+".status",warning="status_vocabulary_unspecified"))
+        elif isinstance(spec, str) and spec != name:
             warnings.append({"path": path + "." + name, "warning": "free_text_field_description_requires_manual_check"})
 
 
@@ -161,14 +188,10 @@ def validate_contract(contract, result, errors, warnings):
         validate_fields(contract["fields"], result, "$", errors, warnings)
     if "required_fields" in contract:
         validate_fields(contract["required_fields"], result, "$", errors, warnings)
-    if any(key in contract for key in ("type", "properties", "required", "items", "enum")):
-        validate_schema(contract, result, "$", errors, warnings)
-    recognized = {"fields", "required_fields", "type", "properties", "required", "items", "enum", "additionalProperties", "$schema", "title", "description"}
-    unrecognized = [key for key in contract if key not in recognized]
-    if unrecognized:
-        warnings.append({"path": "$", "warning": "unvalidated_contract_keys_require_manual_check", "keys": unrecognized})
+    validate_schema({k:v for k,v in contract.items() if k not in {"fields","required_fields"}},
+                    result,"$",errors,warnings)
     if not contract:
-        warnings.append({"path": "$", "warning": "empty_contract_requires_manual_check"})
+        warnings.append(dict(path="$",warning="empty_contract_requires_manual_check"))
 
 
 def within_directory(path, directory):
@@ -179,33 +202,115 @@ def within_directory(path, directory):
         return False
 
 
-def check_artifact_reference(reference, base, output_dir, errors):
-    if not isinstance(reference, str) or not reference.strip():
+def file_check(path, errors, digest=None):
+    prefix = dict(path=str(path))
+    if not path.is_file():
+        errors.append(dict(prefix, error="declared_artifact_missing"))
         return
-    text = reference.strip()
-    candidate = Path(text)
-    if not candidate.is_absolute() and not any(char in text for char in "/\\") and candidate.suffix.lower() not in ARTIFACT_SUFFIXES:
+    if not path.stat().st_size:
+        errors.append(dict(prefix, error="empty_artifact"))
         return
-    full = candidate if candidate.is_absolute() else base / candidate
-    if not within_directory(full, output_dir):
-        errors.append({"path": text, "error": "artifact_outside_output_directory"})
-    elif not full.is_file():
-        errors.append({"path": text, "error": "declared_artifact_missing", "resolved": str(full)})
+    if digest and sha256_file(path) != digest:
+        errors.append(dict(prefix, error="hash_mismatch"))
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".json":
+            read_json(path)
+        elif suffix in {".md",".txt",".bib",".ris",".csv",".html",".tex"}:
+            if not read_text(path).strip():
+                raise ValueError("blank file")
+        elif suffix == ".xml":
+            ET.parse(path)
+        elif suffix in {".docx",".xlsx",".pptx"}:
+            key = {".docx":"word/document.xml",".xlsx":"xl/workbook.xml",".pptx":"ppt/presentation.xml"}[suffix]
+            with zipfile.ZipFile(path) as z:
+                ET.fromstring(z.read(key))
+                if z.testzip():
+                    raise ValueError("damaged office archive")
+        elif suffix in {".pdf",".png"}:
+            with path.open("rb") as f:
+                if suffix == ".pdf":
+                    if not f.read(8).startswith(b"%PDF-"):
+                        raise ValueError("missing PDF signature")
+                    f.seek(max(0,path.stat().st_size-2048))
+                    if b"%%EOF" not in f.read():
+                        raise ValueError("missing PDF trailer")
+                else:
+                    if f.read(8) != b"\x89PNG\r\n\x1a\n" or path.stat().st_size < 45:
+                        raise ValueError("invalid PNG")
+    except (ValueError, OSError, zipfile.BadZipFile, KeyError, ET.ParseError) as exc:
+        errors.append(dict(prefix, error="invalid_artifact", message=str(exc)))
 
 
-def check_artifacts(value, output_dir, errors, key=None, base=None):
-    base = base or output_dir
-    if isinstance(value, dict):
-        for child_key, child in value.items():
-            if child_key in PATH_VALUE_KEYS and isinstance(child, str):
-                check_artifact_reference(child, base, output_dir, errors)
-            else:
-                check_artifacts(child, output_dir, errors, child_key, base)
-    elif isinstance(value, list):
+def check_artifacts(value, output_dir, errors, key=None, source=False, input_dir=None, declared=None):
+    if isinstance(value, list):
         for child in value:
-            check_artifacts(child, output_dir, errors, key, base)
-    elif key in PATH_LIST_KEYS:
-        check_artifact_reference(value, base, output_dir, errors)
+            check_artifacts(child, output_dir, errors, key, source, input_dir, declared)
+    elif isinstance(value, dict):
+        for name, child in value.items():
+            child_source = source or name in {"sources","source","inputs","input_snapshots","source_files"}
+            if (name in PATH_LIST_KEYS and not child_source) or name in {"output_path","artifact_path"}:
+                child_source = False
+            if name in PATH_VALUE_KEYS or name in {"input_file","preview_path"}:
+                if not isinstance(child,str) or not child.strip():
+                    errors.append(dict(path=name,error="empty_path"))
+                    continue
+                if (child_source or name=="input_file") and child.startswith(("https://","http://")):
+                    continue
+                p = Path(child)
+                if child_source or name=="input_file":
+                    if not p.is_absolute():
+                        p = (input_dir/p if input_dir and (input_dir/p).is_file() else output_dir/p)
+                    if not p.is_file():
+                        errors.append(dict(path=child,error="input_source_missing"))
+                    elif value.get("sha256") and sha256_file(p)!=value["sha256"]:
+                        errors.append(dict(path=child,error="source_hash_mismatch"))
+                    continue
+                check_output(p, output_dir, errors, declared, value.get("sha256") if name!="preview_path" else None)
+            else:
+                check_artifacts(child, output_dir, errors, name, child_source, input_dir, declared)
+    elif key in PATH_LIST_KEYS and not source:
+        if isinstance(value,str) and value.strip():
+            check_output(Path(value), output_dir, errors, declared)
+        else:
+            errors.append(dict(path=key, error="invalid_artifact_reference"))
+
+
+def check_output(path, output_dir, errors, declared, digest=None):
+    full = path if path.is_absolute() else output_dir / path
+    if not within_directory(full, output_dir):
+        errors.append(dict(path=str(path), error="artifact_outside_output_directory"))
+        return
+    if declared is not None:
+        declared.add(full.resolve())
+    file_check(full, errors, digest)
+
+
+def check_previews(manifest, output_dir, declared, errors):
+    sources = set()
+    for item in manifest:
+        src = output_dir / item["source"]
+        if (not item.get("source_sha256") or not item.get("renderer") or
+                type(item.get("pages")) is not int or item["pages"] < 1):
+            errors.append(dict(path=str(src),error="incomplete_preview_metadata"))
+            continue
+        check_output(src, output_dir, errors, None, item.get("source_sha256"))
+        sources.add(src.resolve())
+        previews = item["previews"]
+        if not previews or (len(previews)!=item["pages"] and not
+                            (len(previews)==1 and Path(previews[0]).suffix.lower()==".pdf")):
+            errors.append(dict(path=str(src),error="preview_count_mismatch"))
+        for p in previews:
+            if Path(p).suffix.lower() not in {".pdf",".png"}:
+                errors.append(dict(path=p,error="invalid_preview_extension"))
+            check_output(Path(p), output_dir, errors, None)
+        checked = item.get("checked_pages",[])
+        if (item.get("failed_pages") or len(checked) != item["pages"] or
+                any(v != i for i,v in enumerate(checked,1))):
+            errors.append(dict(path=str(src), error="preview_review_incomplete"))
+    for path in declared-sources:
+        if path.suffix.lower() in {".docx",".pptx",".xlsx"}:
+            errors.append(dict(path=str(path), error="missing_preview_manifest_entry"))
 
 
 def main():
@@ -214,8 +319,11 @@ def main():
     parser.add_argument("--result", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--report", required=True)
+    parser.add_argument("--audit", help="Inventory used to verify expected citation/record pairs")
+    parser.add_argument("--evidence", help="Structured citation map")
+    parser.add_argument("--previews", help="Render manifest JSON array")
     args = parser.parse_args()
-    if same_path(args.report, args.case) or same_path(args.report, args.result):
+    if any(p and same_path(args.report,p) for p in (args.case,args.result,args.audit,args.evidence,args.previews)):
         print("check_result: refusing to overwrite case or result JSON", file=sys.stderr)
         return 2
     errors = []
@@ -229,28 +337,40 @@ def main():
         else:
             if "case_id" not in case:
                 errors.append({"path": "case.case_id", "error": "missing_input_case_id"})
-            elif result.get("case_id") != case["case_id"]:
+            elif "case_id" not in result or not json_equal(result["case_id"],case["case_id"]):
                 errors.append({"path": "case_id", "error": "case_id_mismatch", "expected": case["case_id"], "actual": result.get("case_id")})
             if "output_contract" not in case:
                 warnings.append({"path": "$", "warning": "no_output_contract_requires_manual_check"})
             else:
                 validate_contract(case["output_contract"], result, errors, warnings)
-            check_artifacts(result, output_dir, errors)
+            declared = set()
+            check_artifacts(result, output_dir, errors, input_dir=Path(args.case).parent, declared=declared)
+            if any(same_path(args.report,p) for p in declared):
+                print("Refusing to overwrite a declared artifact", file=sys.stderr)
+                return 2
+            if result.get("status") == "completed" and result.get("primary_artifacts") == []:
+                errors.append(dict(path="primary_artifacts",error="empty_completed_artifact_list"))
+            if args.previews or any(p.suffix.lower() in {".docx",".pptx",".xlsx"} for p in declared):
+                check_previews(read_json(args.previews) if args.previews else [],output_dir,declared,errors)
+            if args.audit or args.evidence:
+                if not (args.audit and args.evidence):
+                    raise ValueError("Supply both --audit and --evidence")
+                from evidence import validate
+                validate(read_json(args.audit), read_json(args.evidence), case["case_id"], errors, warnings,
+                         Path(args.case).resolve().parent, output_dir.resolve(),result.get("status"))
         report = {
             "status": "failed" if errors else "completed",
+            "review_required": bool(warnings),
+            "evidence_checked": bool(args.audit and args.evidence),
             "case_id": result.get("case_id") if isinstance(result, dict) else None,
             "errors": errors,
             "warnings": warnings,
             "scope_limit": "Only machine-readable constraints are checked. Warnings and unexpressed task requirements still need agent review.",
         }
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, OverflowError, re.error) as error:
         report = {"status": "failed", "errors": [{"path": "$", "error": "validation_runtime_failure", "message": str(error)}], "warnings": warnings}
-    report_path = Path(args.report)
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(report_path, "w", encoding="utf-8", newline="\n") as handle:
-        json.dump(report, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-    print(json.dumps({"status": report["status"], "errors": len(report["errors"]), "warnings": len(report["warnings"]), "report": str(report_path)}, ensure_ascii=False))
+    write_json(args.report, report)
+    print(json.dumps({"status": report["status"], "errors": len(report["errors"]), "warnings": len(report["warnings"]), "report": args.report}, ensure_ascii=False))
     return 2 if report["status"] == "failed" else 0
 
 

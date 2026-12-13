@@ -4,38 +4,44 @@
 
 ## 1. 身份、证据与修改的稳定锚点
 
-建议分别使用 `Cxxxx`（论断/引用点）、`Rxxxxxxxxxxxx`（原始文献记录）、`Dxxxxxxxxxxxx`（去重候选）和 `CHxxxx`（原子修改）。若案例已有 ID，则保留原 ID 并建立别名，不替换输入身份。
+论断用 Q、引用点用 C、原始记录用 R、去重候选用 D、修改用 CH，互不混用。保留已有 ID 与别名。引用点标识由小节、语法、原始引文及同类出现次序计算。记录标识基于原键及同键出现次序，无键时使用记录内容。它们在改其他条目时通常稳定，但重命名、同键插入、重编号和内容变化可能改变 ID。保存文件摘要、原记录位置和前后映射，不能假设跨版本自动相等。
 
-输入清单记录相对路径、SHA-256、文件类型和解析状态。论断映射至少包含：
+按最终成品的盘点建立内部证据，原稿与成稿通过变更报告的 `citation_transitions` 关联。用 `evidence.py` 生成模板，保留自动填写的定位，人工阅读原文后写入。下列为一条引用点的局部示意，ID 必须替换成真实盘点值。
 
 ```json
 {
-  "claim_id": "C0001",
-  "manuscript_anchor": {"section": "原章节", "line_or_paragraph": "原位置"},
-  "claim_text": "需要来源的原句",
-  "source_artifact": "原稿相对路径",
-  "output_artifact": "成品相对路径",
-  "output_anchor": {"section": "成品章节", "line_or_paragraph": "成品位置"},
-  "before_citation_text": "修改前引用文本",
-  "after_citation_text": "修改后引用文本",
-  "record_ids": ["R原始记录"],
-  "final_reference_ids": ["最终条目ID"],
-  "evidence": [{"source_artifact": "原文相对路径", "source_record_id": "R原始记录", "locator": "PDF页序与印刷页码/章节/图表", "excerpt": "与判断直接相关的原文"}],
-  "support": "supported | partially_supported | not_supported | not_verifiable",
-  "reason": "说明覆盖范围，而非仅写题名相关",
-  "uncertainty": []
+  "claims": [
+    {"claim_id":"Q01","text":"甲在平原样本上误差为 6%","links":[{"citation_id":"C01","record_id":"R01"}]},
+    {"claim_id":"Q02","text":"自动化成本降低","links":[],"reason":"原文没有依据，已列为待确认"}
+  ],
+  "checks": [
+    {"claim_id":"Q01","citation_id":"C01","record_id":"R01","support":"supported","relation":"direct",
+     "reason":"样本、指标与数值均相符","evidence":[{"source_artifact":"abstract.txt","line":2,
+     "locator":"摘要第 2 行","excerpt":"甲在平原样本上误差为 6%"}]}
+  ],
+  "source_checks": [
+    {"record_id":"R01","identity":"local_match","metadata":"metadata_conflict",
+     "method":"原文首页与库记录比对","locator":"原文首页及文献库第 1 项","conflict":"网络年与印刷年待裁决"}
+  ]
 }
 ```
 
-证据定位优先原文页码、章节、图表和精确文本；PDF 页序与论文印刷页码不一致时分别记录。摘要只能支持其实际表达的结论。数据库记录可核验书目信息，不能替代原文语义证据。摘录保持原意和限定条件，不把相关、体外或小样本结果扩大为因果、临床或普遍结论。
+- 每个论断单列一行，先列出其所有 links，再对每个三元组填一条 checks。一个点有两篇文献，或一篇文献支持两个论断，都要拆成两行；未加引文的句子也要逐句判断并说明去向。核对对象、比较组、指标、数值、单位、时间、方向和适用范围。勘误、撤稿或不同版本须核对具体来源。
+- 支持使用 `supported/direct`。部分支持用 `partially_supported/partial` 及 `uncovered`。未研究该情形、相反结论、未提供支持分别用 `not_supported/out_of_scope`、`not_supported/contradicted`、`not_supported/no_support`。材料不可得或不足用 `not_verifiable/unavailable` 或 `not_verifiable/insufficient`，写明原因。审计完成不代表结论成立。
+- `source_artifact` 指向本地可读文件，可相对 case 所在目录或 output。保留原始 URL、时间、抓取版本和摘要。文本证据会核对摘录及可选 1 起算的 line，二进制定位必须实看。PDF 可同时附带逐页提取文本和源文件摘要。若无依据禁止填入支持结论。
+- `actions` 中的 `claim_reference_consistency` 按三元组计数，`source_verification` 按独立原始记录计数。已检查但不支持也计入已处理。其余四项按实际对象计数，所有未处理 ID 都要列出。非完成状态写 reason，不适用时范围计 0，确属可选时标明 required 为 false。保留主体字段、原稿与成品定位、字段变化、旧新编号、处置决定和差异记录，必要时链接独立报告。
+
+保留模板的 input_snapshots（与传入的盘点完全一致）和每行 anchor。另用 original_anchor、原稿摘要及引用变更报告记录编辑前的定位。未处理配对用 `Q编号/C编号/R编号` 依次连接作为 unresolved_ids 的一项，未判断的行不计入 checks。模板默认值是待填写项，不可直接交付。
+
+证据定位优先原文页码、章节、图表和精确文本。PDF 页序与论文印刷页码不一致时分别记录。摘要只能支持实际表达的结论。数据库记录可核验书目信息，不能替代原文语义证据。摘录保持原意和限定条件，不把相关、体外或小样本结果扩大为因果、临床或普遍结论。
 
 ## 2. 保守、版本感知的去重判据
 
 先保留每条原始记录，再按以下顺序生成候选：
 
-1. **强标识**：DOI 经过去除 `doi:`、DOI URL 前缀、首尾括号与句末标点后大小写不敏感比较。相同有效 DOI 可判同一记录身份，但冲突字段仍需来源裁决。PMID、arXiv ID 等标识仅在类型明确且规范化规则明确时使用，不能跨标识类型直接相等。
+1. **强标识**：DOI 经过去除 `doi:`、DOI URL 前缀、首尾括号与句末标点后大小写不敏感比较。相同 DOI 仅为候选依据，须先确认标识归属。PMID、arXiv ID 等标识仅在类型明确且规范化规则明确时使用，不能跨标识类型直接相等。
 2. **组合字段**：规范题名完全一致，并且完整作者序列与年份一致，可形成高置信候选。仅题名相似、仅第一作者相同或仅年份相同均不足以合并。
-3. **版本关系**：预印本—正式版、会议—期刊版须有共享标识、原文相互声明或可信数据库关系。若正式版被任务指定为优先引用版本，可将旧引用指向正式版，但保留预印本 ID、版本关系和字段来源；扩展版内容实质不同则应保持独立。
+3. **版本关系**：预印本—正式版、会议—期刊版须有共享标识、原文相互声明或可信数据库关系。若任务优先正式版，先在该版本重新定位原论断，确认后再改指向，保留版本关系和字段来源。结论只在旧版出现时不得直接改引。扩展版内容实质不同则保持独立。
 4. **冲突处理**：年份差异常来自在线优先与正式卷期，卷期页差异可能反映版本变化，均不能静默覆盖。保留各值及来源，并在无法裁决时设 `needs_review`。
 
 每个候选必须落到 `merge`、`keep_separate` 或 `needs_review`。`keep_separate` 也记录判据，尤其是同名作者、同名短篇论文、不同研究共用近似项目名称等易误并情形。合并操作以最终条目 ID 为汇点，把所有引用键、编号和证据映射同步到该 ID。
@@ -50,7 +56,7 @@
 4. 同步更新所有引用位置和交叉引用，按新编号重建文末列表。不能仅替换正文，也不能只重排列表。
 5. 以输入快照和修改报告复核差异。再次执行时不应产生额外变化；多对一映射对应的重复文末条目必须已归并。
 
-`citation_tool.py remap` 只负责文本中可明确识别的数字标记，并以新文件保存。它会展开再压缩数字范围，可能规范化组内空格；自动替换后必须检查这些差异。脚本不物理重排多行条目、不更新 Office 域、不处理语义歧义，故不是完整事务的替代品。
+`remap` 按批准的字符跨度替换并按号移动完整条目。重新读取成稿，对照变更报告检查物理排序、引用成员及指向的记录 ID。自动模式遇到分组、未识别行或身份冲突须先人工解决。每个归并组都要比对所有标识、题名、作者、年代、类型、出版者及版本，不能把两两相似传递成整组归并。
 
 著者—出版年制按目标规范核对作者消歧、年份后缀、共引排序和 `et al.` 用法；同一作者同年不同文献的 `2020a/2020b` 必须与列表一致。脚注制保持注释号和文献身份分离，不把脚注号直接当参考文献号。
 
@@ -108,32 +114,11 @@ Author, A. A., & Author, B. B. (Year). Article title in sentence case. Journal T
 
 DOI 语法有效只是格式检查；DOI 可解析通常只支持身份与部分元数据；数据库主题相关不等于支持论断。三个层次不可合并成一句“来源已核验”。无网络时仍可完成本地身份归一化、原文比对和一致性检查，但外部真实性核验须标为未完成。
 
+例如原稿引预印本，期刊版出版年不同，且无法获得全文。分别记录预印本身份已核实、期刊版年份冲突、期刊版论断不可核验，保留原引用和未解决问题。只要求摘要比对时另记外部核验未执行。只有任务必需的核验失败才影响总体完成度。
+
 ## 6. 结构化结果与最小自检
 
-若当案没有更具体的合同，可用 `citation_map.json` 保存完整证据，用 `result.json` 提供合同要求的摘要。建议内部证据结构为：
-
-```json
-{
-  "case_id": "与输入一致",
-  "input_snapshots": [],
-  "actions": {
-    "citation_placement": {"status": "completed", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "items": []},
-    "numbering_cross_references": {"status": "not_applicable", "reason": "仅在有依据时使用", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "items": []},
-    "deduplication": {"status": "completed", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "decisions": []},
-    "format_conversion": {"status": "partial", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "field_changes": [], "limits": []},
-    "source_verification": {"status": "partial", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "checks": []},
-    "claim_reference_consistency": {"status": "completed", "scope_count": 0, "processed_count": 0, "unresolved_ids": [], "artifact_refs": [], "checks": []}
-  },
-  "number_map": {},
-  "uncertainties": [],
-  "anomalies": [],
-  "changes": []
-}
-```
-
-`scope_count` 是实际盘点出的目标对象数，`processed_count` 是已处理对象数，`unresolved_ids` 列出二者差异；不能用空数组代替范围计数。去重无候选时应表达为“已检查全部原始记录，候选为 0”，而不是仅凭空决定列表宣称完成。章节、引用点和原始条目分别保留总数及最终去向。
-
-最终自检必须回答：
+使用脚本模板中的六动作字段，勿将示例计数带入实际结果。逐项核对以下问题。
 
 - 六个动作是否都有状态、覆盖范围和不适用依据？
 - 所有原引用点与所有原始条目是否有最终去向？

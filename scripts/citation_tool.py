@@ -1,828 +1,129 @@
 #!/usr/bin/env python3
-"""Deterministic citation inventory and explicit numeric remapping.
-
-Standard library only. The inspect command never merges records or edits inputs.
-The remap command requires an explicit old-to-new map and a distinct output path.
-"""
-
+"""Audit, safely renumber text citations, or export a bibliography with round-trip checks."""
 import argparse
-import hashlib
+from collections import Counter, defaultdict
 import json
-import os
-import re
-import sys
-import tempfile
-import unicodedata
-import xml.etree.ElementTree as ET
-from collections import defaultdict
-from difflib import SequenceMatcher
 from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+# Also support loading this CLI by file path from an external test runner.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ref_core import (atomic_write_text, distinct, duplicate_candidates, load_json, load_library,
+                      read_text, same_path, sha256_file, write_json)
+from citation_text import (assign_sites, compress_numbers, first_numbers, heading_info,
+                           is_reference_heading, match_reference_labels, scan, sequence_issues)
 
 
-DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$", re.I)
-NUMERIC_RE = re.compile(r"([\[\［])(\d+(?:\s*(?:[-–—,，;；])\s*\d+)*)([\]\］])")
-PANDOC_RE = re.compile(r"\[([^\]\n]*@[A-Za-z0-9_:.#$%&+?<>~/-]+[^\]\n]*)\]")
-AT_KEY_RE = re.compile(r"@([A-Za-z0-9_:.#$%&+?<>~/-]+)")
-LATEX_CITE_RE = re.compile(
-    r"\\cite[A-Za-z]*\*?(?:\[[^\]]*\]){0,2}\{([^}]*)\}"
-)
-REF_LABEL_RE = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[.、\)])\s+(\S.*)$")
-RANGE_RE = re.compile(r"^(\d+)\s*[-–—]\s*(\d+)$")
-REFERENCE_HEADINGS = {
-    "references", "reference", "bibliography", "referencelist",
-    "参考文献", "参考文献列表", "引用文献", "文献列表",
-}
-
-
-def same_path(first, second):
-    if Path(first).resolve() == Path(second).resolve():
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
-
-
-def reject_duplicate_json_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON object key: " + key)
-        result[key] = value
-    return result
-
-
-def load_json(path):
-    return json.loads(read_text(path), object_pairs_hook=reject_duplicate_json_keys)
-
-
-def heading_info(line):
-    stripped = line.lstrip()
-    markdown = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", stripped)
-    if markdown:
-        return len(markdown.group(1)), markdown.group(2).strip()
-    latex = re.match(r"^\\(section|subsection|subsubsection)\*?\{([^}]*)\}", stripped)
-    if latex:
-        level = {"section": 1, "subsection": 2, "subsubsection": 3}[latex.group(1)]
-        return level, latex.group(2).strip()
-    return None
-
-
-def is_reference_heading(title):
-    normalized = unicodedata.normalize("NFKC", title).casefold()
-    normalized = "".join(char for char in normalized if char.isalnum())
-    return normalized in REFERENCE_HEADINGS
-
-
-def read_text(path):
-    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
-        return handle.read()
-
-
-def atomic_write_text(path, text, encoding="utf-8"):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding=encoding, newline="", dir=str(target.parent), prefix=target.name + ".", suffix=".tmp", delete=False) as handle:
-            temporary = handle.name
-            handle.write(text)
-        os.replace(temporary, target)
-    except Exception:
-        if temporary:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-        raise
-
-
-def write_json(path, data):
-    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    atomic_write_text(path, text, "utf-8")
-
-
-def sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def plain(value):
-    if value is None:
-        return ""
-    if isinstance(value, (list, tuple)):
-        return "; ".join(plain(item) for item in value if plain(item))
-    if isinstance(value, dict):
-        return plain(value.get("name") or value.get("literal") or "")
-    return str(value).strip()
-
-
-def normalized_text(value):
-    value = plain(value)
-    value = re.sub(r"\\[A-Za-z]+\*?(?:\s|$)", " ", value)
-    value = value.replace("{", "").replace("}", "")
-    value = unicodedata.normalize("NFKC", value).casefold()
-    return "".join(char for char in value if char.isalnum())
-
-
-def normalized_doi(value):
-    doi = plain(value).strip().strip("{}<>")
-    doi = re.sub(r"^doi\s*:\s*", "", doi, flags=re.I)
-    doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", doi, flags=re.I)
-    doi = doi.rstrip(".,;，。；").strip().lower()
-    return doi
-
-
-def normalized_author(value):
-    author = normalized_text(value)
-    if not author:
-        return ""
-    raw = plain(value).replace("{", "").replace("}", "").strip()
-    if "," in raw:
-        raw = raw.split(",", 1)[0]
-    elif re.fullmatch(r"[\w\-]+(?:\s+[\w\-]+)+", raw, re.U):
-        raw = raw.split()[-1]
-    return normalized_text(raw) or author
-
-
-def normalized_full_author(value):
-    raw = plain(value).replace("{", "").replace("}", "").strip()
-    if "," in raw:
-        parts = [part.strip() for part in raw.split(",")]
-        raw = " ".join(part for part in parts[1:] + parts[:1] if part)
-    return normalized_text(raw)
-
-
-def split_authors(value):
-    if isinstance(value, list):
-        return [plain(item) for item in value if plain(item)]
-    raw = plain(value)
-    if not raw:
-        return []
-    parts = []
-    depth = 0
-    start = 0
-    position = 0
-    while position < len(raw):
-        char = raw[position]
-        if char == "{" and (position == 0 or raw[position - 1] != "\\"):
-            depth += 1
-        elif char == "}" and (position == 0 or raw[position - 1] != "\\"):
-            depth = max(0, depth - 1)
-        elif depth == 0:
-            match = re.match(r"\s+and\s+", raw[position:], re.I)
-            if match:
-                parts.append(raw[start:position].strip())
-                position += len(match.group(0))
-                start = position
-                continue
-        position += 1
-    parts.append(raw[start:].strip())
-    if len(parts) > 1:
-        return [part for part in parts if part]
-    if ";" in raw:
-        return [part.strip() for part in raw.split(";") if part.strip()]
-    return [raw]
-
-
-def year_of(value):
-    match = re.search(r"(?:18|19|20|21)\d{2}", plain(value))
-    return match.group(0) if match else ""
-
-
-def balanced_entry(text, start):
-    opener = text[start]
-    closer = "}" if opener == "{" else ")"
-    depth = 0
-    quoted = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if escaped:
-            escaped = False
+def read_catalog(paths):
+    records, sources, problems, occurrences = [], [], [], Counter()
+    for i, path in enumerate(paths):
+        try:
+            loaded, digest = load_library(path, i, occurrences, problems)
+        except (OSError, UnicodeError, ValueError, ET.ParseError, TypeError, IndexError, KeyError) as exc:
+            problems.append(dict(type="library_read_failure", path=str(path), error=str(exc)))
             continue
-        if char == "\\":
-            escaped = True
-            continue
-        if char == '"' and depth == 1:
-            quoted = not quoted
-        if quoted:
-            continue
-        if char == opener:
-            depth += 1
-        elif char == closer:
-            depth -= 1
-            if depth == 0:
-                return text[start + 1:index], index + 1
-    raise ValueError("Unclosed BibTeX entry")
-
-
-def bib_value(text, position):
-    while position < len(text) and text[position].isspace():
-        position += 1
-    if position >= len(text):
-        raise ValueError("Missing BibTeX field value")
-    if text[position] == "{":
-        depth = 0
-        for index in range(position, len(text)):
-            if text[index] == "{" and (index == 0 or text[index - 1] != "\\"):
-                depth += 1
-            elif text[index] == "}" and (index == 0 or text[index - 1] != "\\"):
-                depth -= 1
-                if depth == 0:
-                    return text[position + 1:index], index + 1
-        raise ValueError("Unclosed BibTeX field")
-    if text[position] == '"':
-        index = position + 1
-        while index < len(text):
-            if text[index] == '"' and text[index - 1] != "\\":
-                return text[position + 1:index], index + 1
-            index += 1
-        raise ValueError("Unclosed quoted BibTeX field")
-    match = re.match(r"[^,\s]+", text[position:])
-    if not match:
-        raise ValueError("Invalid BibTeX field value")
-    return match.group(0), position + len(match.group(0))
-
-
-def parse_bibtex(text):
-    records = []
-    cursor = 0
-    while True:
-        match = re.search(r"@([A-Za-z]+)\s*([{(])", text[cursor:])
-        if not match:
-            break
-        entry_type = match.group(1).lower()
-        opener_at = cursor + match.start(2)
-        body, end = balanced_entry(text, opener_at)
-        cursor = end
-        if entry_type in {"comment", "string", "preamble"}:
-            continue
-        comma = body.find(",")
-        if comma < 0:
-            raise ValueError("BibTeX entry has no citation key")
-        key = body[:comma].strip()
-        fields = {}
-        position = comma + 1
-        while position < len(body):
-            while position < len(body) and (body[position].isspace() or body[position] == ","):
-                position += 1
-            if position >= len(body):
-                break
-            name_match = re.match(r"[A-Za-z][A-Za-z0-9_\-]*", body[position:])
-            if not name_match:
-                raise ValueError("Invalid BibTeX field name in entry " + key)
-            name = name_match.group(0).lower()
-            position += len(name_match.group(0))
-            while position < len(body) and body[position].isspace():
-                position += 1
-            if position >= len(body) or body[position] != "=":
-                raise ValueError("Missing '=' in BibTeX entry " + key)
-            value, position = bib_value(body, position + 1)
-            if name in fields:
-                raise ValueError("Duplicate BibTeX field '" + name + "' in entry " + key)
-            fields[name] = value
-        records.append({"entrytype": entry_type, "id": key, "fields": fields})
-    return records
-
-
-def parse_ris(text):
-    records = []
-    fields = {}
-    last_tag = None
-    for line in text.splitlines():
-        match = re.match(r"^([A-Z][A-Z0-9])  - ?(.*)$", line)
-        if match:
-            tag, value = match.groups()
-            if tag == "TY":
-                if fields:
-                    raise ValueError("RIS record is missing an ER terminator before the next TY")
-                fields = {}
-            fields.setdefault(tag, []).append(value.strip())
-            last_tag = tag
-            if tag == "ER":
-                records.append({"entrytype": plain(fields.get("TY")), "id": plain(fields.get("ID")), "fields": fields})
-                fields = {}
-                last_tag = None
-        elif last_tag and fields.get(last_tag) and line.strip():
-            fields[last_tag][-1] += " " + line.strip()
-    if fields:
-        raise ValueError("RIS record is missing an ER terminator")
-    return records
-
-
-def xml_text(node, path):
-    child = node.find(path)
-    return plain("".join(child.itertext())) if child is not None else ""
-
-
-def parse_endnote(path):
-    root = ET.parse(path).getroot()
-    records = []
-    for record in root.findall(".//record"):
-        authors = [plain("".join(node.itertext())) for node in record.findall("./contributors/authors/author") if plain("".join(node.itertext()))]
-        fields = {
-            "title": xml_text(record, "./titles/title"),
-            "author": authors,
-            "year": xml_text(record, "./dates/year"),
-            "journal": xml_text(record, "./periodical/full-title"),
-            "volume": xml_text(record, "./volume"),
-            "issue": xml_text(record, "./number"),
-            "pages": xml_text(record, "./pages"),
-            "doi": xml_text(record, "./electronic-resource-num"),
-            "publisher": xml_text(record, "./publisher"),
-        }
-        records.append({"entrytype": xml_text(record, "./ref-type"), "id": "", "fields": fields})
-    return records
-
-
-def csl_authors(value):
-    authors = []
-    if isinstance(value, list):
-        for item in value:
-            if isinstance(item, dict):
-                name = plain(item.get("literal") or item.get("name"))
-                if not name:
-                    name = " ".join(plain(item.get(key)) for key in ("given", "family") if plain(item.get(key)))
-                if name:
-                    authors.append(name)
-            elif plain(item):
-                authors.append(plain(item))
-    elif plain(value):
-        authors = split_authors(value)
-    return authors
-
-
-def parse_json_library(data):
-    if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        items = None
-        for key in ("references", "items", "entries", "records"):
-            if isinstance(data.get(key), list):
-                items = data[key]
-                break
-        if items is None:
-            record_keys = {"title", "DOI", "doi", "author", "authors", "year", "issued"}
-            if record_keys.intersection(data):
-                items = [data]
-            else:
-                items = []
-                for key, value in data.items():
-                    if isinstance(value, dict):
-                        item = dict(value)
-                        item.setdefault("id", key)
-                        items.append(item)
-    else:
-        raise ValueError("JSON library must be an object or array")
-    records = []
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError("Every JSON reference must be an object")
-        records.append({"entrytype": plain(item.get("type", item.get("entrytype", ""))), "id": plain(item.get("id", item.get("key", ""))), "fields": dict(item)})
-    return records
-
-
-def field(fields, *names):
-    for name in names:
-        value = fields.get(name)
-        if isinstance(value, list):
-            value = value[0] if value else ""
-        if plain(value):
-            return plain(value)
-    return ""
-
-
-def canonical_record(raw, source, source_hash, index, library_index):
-    fields = raw.get("fields", {})
-    entrytype = plain(raw.get("entrytype"))
-    record_id = "R" + sha256_bytes((str(library_index) + "\0" + source_hash + "\0" + str(index)).encode())[:12]
-    input_id = plain(raw.get("id")) or record_id
-    if set(fields) and all(isinstance(key, str) and re.fullmatch(r"[A-Z][A-Z0-9]", key) for key in fields):
-        authors = fields.get("AU", []) + fields.get("A1", [])
-        title = field(fields, "TI", "T1")
-        year = year_of(field(fields, "PY", "Y1", "DA"))
-        journal = field(fields, "JO", "JF", "T2")
-        doi = field(fields, "DO")
-        volume = field(fields, "VL")
-        issue = field(fields, "IS")
-        start = field(fields, "SP")
-        end = field(fields, "EP")
-        pages = start + ("-" + end if end else "")
-        entrytype = field(fields, "TY") or entrytype
-        publisher = field(fields, "PB")
-        extra = dict(fields)
-    else:
-        authors = csl_authors(fields.get("author", fields.get("authors", "")))
-        title = field(fields, "title", "TI", "T1")
-        year_value = field(fields, "year", "date", "PY", "Y1")
-        if not year_value and isinstance(fields.get("issued"), dict):
-            date_parts = fields["issued"].get("date-parts", [])
-            if date_parts and date_parts[0]:
-                year_value = plain(date_parts[0][0])
-        elif not year_value:
-            year_value = plain(fields.get("issued"))
-        year = year_of(year_value)
-        journal = field(fields, "journal", "journaltitle", "container-title", "booktitle", "venue", "JO", "JF")
-        doi = field(fields, "doi", "DOI", "DO")
-        volume = field(fields, "volume", "VL")
-        issue = field(fields, "number", "issue", "IS")
-        pages = field(fields, "pages", "page", "SP")
-        publisher = field(fields, "publisher", "PB")
-        extra = dict(fields)
-    doi = normalized_doi(doi)
-    canonical_values = {
-        "title": title,
-        "authors": authors,
-        "year": year,
-        "venue": journal,
-        "volume": volume,
-        "issue": issue,
-        "pages": pages,
-        "doi": doi,
-        "publisher": publisher,
-    }
-    empty_fields = [name for name, value in canonical_values.items() if not value]
-    return {
-        "record_id": record_id,
-        "input_id": input_id,
-        "source": str(source),
-        "source_sha256": source_hash,
-        "library_index": library_index,
-        "source_index": index,
-        "entrytype": entrytype,
-        "title": title,
-        "authors": authors,
-        "year": year,
-        "venue": journal,
-        "volume": volume,
-        "issue": issue,
-        "pages": pages,
-        "doi": doi,
-        "doi_syntax_valid": bool(doi and DOI_RE.match(doi)),
-        "publisher": publisher,
-        "empty_fields": empty_fields,
-        "normalized_title": normalized_text(title),
-        "normalized_authors": [normalized_author(author) for author in authors],
-        "normalized_authors_full": [normalized_full_author(author) for author in authors],
-        "original_fields": extra,
-    }
-
-
-def load_library(path, library_index):
-    source = Path(path)
-    digest = sha256_file(source)
-    suffix = source.suffix.lower()
-    if suffix in {".bib", ".bibtex"}:
-        raw_records = parse_bibtex(read_text(source))
-    elif suffix == ".ris":
-        raw_records = parse_ris(read_text(source))
-    elif suffix == ".xml":
-        raw_records = parse_endnote(source)
-    elif suffix == ".json":
-        raw_records = parse_json_library(load_json(source))
-    else:
-        head = read_text(source).lstrip()
-        if head.startswith("@"):
-            raw_records = parse_bibtex(head)
-        elif head.startswith("{") or head.startswith("["):
-            raw_records = parse_json_library(json.loads(head, object_pairs_hook=reject_duplicate_json_keys))
-        elif head.startswith("TY  -"):
-            raw_records = parse_ris(head)
-        else:
-            raise ValueError("Unsupported library format: " + str(source))
-    return [canonical_record(raw, str(source), digest, index, library_index) for index, raw in enumerate(raw_records)], digest
-
-
-def numeric_parts(content):
-    numbers = []
-    for token in re.split(r"[,，;；]", content):
-        token = token.strip()
-        range_match = RANGE_RE.match(token)
-        if range_match:
-            start, end = map(int, range_match.groups())
-            if end < start or end - start > 1000:
-                raise ValueError("Invalid or excessive numeric citation range: " + token)
-            numbers.extend(range(start, end + 1))
-        elif token.isdigit():
-            numbers.append(int(token))
-        else:
-            raise ValueError("Invalid numeric citation: " + content)
-    return numbers
-
-
-def compress_numbers(numbers):
-    ordered = sorted(set(numbers))
-    groups = []
-    index = 0
-    while index < len(ordered):
-        end = index
-        while end + 1 < len(ordered) and ordered[end + 1] == ordered[end] + 1:
-            end += 1
-        length = end - index + 1
-        if length >= 3:
-            groups.append(str(ordered[index]) + "-" + str(ordered[end]))
-        else:
-            groups.extend(str(number) for number in ordered[index:end + 1])
-        index = end + 1
-    return ", ".join(groups)
-
-
-def manuscript_citations(text, source):
-    citations = []
-    labels = []
-    section = ""
-    fenced = False
-    fence_marker = ""
-    reference_level = None
-    for line_number, line in enumerate(text.splitlines(), 1):
-        stripped = line.lstrip()
-        fence = re.match(r"^(```+|~~~+)", stripped)
-        if fence:
-            marker = fence.group(1)[0] * 3
-            if not fenced:
-                fenced = True
-                fence_marker = marker
-            elif stripped.startswith(fence_marker):
-                fenced = False
-            continue
-        if fenced:
-            continue
-        if re.match(r"^\\begin\{thebibliography\}", stripped):
-            reference_level = 0
-        elif re.match(r"^\\end\{thebibliography\}", stripped):
-            reference_level = None
-        heading = heading_info(line)
-        if heading:
-            level, section = heading
-            if is_reference_heading(section):
-                reference_level = level
-            elif reference_level is not None and level <= reference_level:
-                reference_level = None
-        in_references = reference_level is not None
-        label = REF_LABEL_RE.match(line) if in_references else None
-        label_prefix = re.match(r"^\s*(?:\[\d+\]|\d+[.、\)])\s+", line) if in_references else None
-        if label:
-            labels.append({"source": str(source), "number": int(label.group(1) or label.group(2)), "line": line_number, "text": label.group(3)})
-        occupied = []
-        for match in LATEX_CITE_RE.finditer(line):
-            keys = [key.strip() for key in match.group(1).split(",") if key.strip()]
-            citations.append({"citation_id": "", "source": str(source), "style": "latex", "raw": match.group(0), "line": line_number, "column": match.start() + 1, "section": section, "keys": keys})
-            occupied.append(match.span())
-        for match in PANDOC_RE.finditer(line):
-            if any(start < match.end() and end > match.start() for start, end in occupied):
-                continue
-            keys = AT_KEY_RE.findall(match.group(1))
-            citations.append({"citation_id": "", "source": str(source), "style": "pandoc", "raw": match.group(0), "line": line_number, "column": match.start() + 1, "section": section, "keys": keys})
-        for match in NUMERIC_RE.finditer(line):
-            if label_prefix and match.start() < label_prefix.end():
-                continue
-            if any(start < match.end() and end > match.start() for start, end in occupied):
-                continue
-            numbers = numeric_parts(match.group(2))
-            citations.append({"citation_id": "", "source": str(source), "style": "numeric", "raw": match.group(0), "line": line_number, "column": match.start() + 1, "section": section, "numbers": numbers})
-    return citations, labels
-
-
-def match_reference_labels(labels, records):
-    """Resolve only nonduplicated labels with a unique normalized-title match."""
-    label_map = {}
-    matches_by_line = []
-    label_counts = defaultdict(int)
-    for label in labels:
-        label_counts[label["number"]] += 1
-    for label in labels:
-        haystack = normalized_text(label["text"])
-        matches = [record for record in records if record["normalized_title"] and record["normalized_title"] in haystack]
-        record_ids = sorted({record["record_id"] for record in matches})
-        duplicate_label = label_counts[label["number"]] > 1
-        matches_by_line.append({"source": label["source"], "line": label["line"], "number": label["number"], "record_ids": record_ids, "duplicate_label": duplicate_label})
-        if len(record_ids) == 1 and not duplicate_label:
-            label_map[label["number"]] = record_ids[0]
-    return label_map, matches_by_line
-
-
-def candidate_conflicts(left, right):
-    conflicts = []
-    comparisons = [
-        ("title", normalized_text(left["title"]), normalized_text(right["title"])),
-        ("authors", left["normalized_authors_full"], right["normalized_authors_full"]),
-        ("year", left["year"], right["year"]),
-        ("doi", left["doi"], right["doi"]),
-        ("venue", normalized_text(left["venue"]), normalized_text(right["venue"])),
-        ("volume", normalized_text(left["volume"]), normalized_text(right["volume"])),
-        ("issue", normalized_text(left["issue"]), normalized_text(right["issue"])),
-        ("pages", normalized_text(left["pages"]), normalized_text(right["pages"])),
-    ]
-    for name, first, second in comparisons:
-        if first and second and first != second:
-            values = [left["authors"], right["authors"]] if name == "authors" else [left.get(name, ""), right.get(name, "")]
-            conflicts.append({"field": name, "values": values})
-    return conflicts
-
-
-def candidate_field_gaps(left, right):
-    gaps = []
-    for name in ("title", "authors", "year", "venue", "volume", "issue", "pages", "doi", "publisher"):
-        left_present = bool(left.get(name))
-        right_present = bool(right.get(name))
-        if left_present != right_present:
-            gaps.append({"field": name, "present_in": [left["record_id"] if left_present else right["record_id"]]})
-    return gaps
-
-
-def duplicate_candidates(records):
-    pairs = {}
-    truncated_groups = []
-
-    def add(first, second, basis):
-        key = tuple(sorted((first["record_id"], second["record_id"])))
-        pairs.setdefault(key, {"records": (first, second), "basis": set()})["basis"].add(basis)
-
-    by_doi = defaultdict(list)
-    by_title = defaultdict(list)
-    by_author_year = defaultdict(list)
-    for record in records:
-        if record["doi"] and record["doi_syntax_valid"]:
-            by_doi[record["doi"]].append(record)
-        if record["normalized_title"]:
-            by_title[record["normalized_title"]].append(record)
-        if record["normalized_authors"] and record["year"]:
-            by_author_year[(record["normalized_authors"][0], record["year"])].append(record)
-    for group in by_doi.values():
-        for index, first in enumerate(group):
-            for second in group[index + 1:]:
-                add(first, second, "exact_normalized_doi")
-    for group in by_title.values():
-        for index, first in enumerate(group):
-            for second in group[index + 1:]:
-                add(first, second, "exact_normalized_title")
-    for group_key, group in by_author_year.items():
-        if len(group) > 100:
-            truncated_groups.append({"first_author": group_key[0], "year": group_key[1], "records": len(group), "limit": 100})
-            continue
-        for index, first in enumerate(group):
-            for second in group[index + 1:]:
-                if first["normalized_title"] and second["normalized_title"] and first["normalized_title"] != second["normalized_title"]:
-                    ratio = SequenceMatcher(None, first["normalized_title"], second["normalized_title"]).ratio()
-                    if ratio >= 0.96:
-                        add(first, second, "high_title_similarity_same_first_author_year")
-    output = []
-    for (left_id, right_id), value in sorted(pairs.items()):
-        left, right = value["records"]
-        basis = sorted(value["basis"])
-        conflicts = candidate_conflicts(left, right)
-        same_authors = bool(left["normalized_authors_full"] and left["normalized_authors_full"] == right["normalized_authors_full"])
-        same_year = bool(left["year"] and left["year"] == right["year"])
-        if "exact_normalized_doi" in basis:
-            decision = "merge"
-            confidence = "high"
-        elif "exact_normalized_title" in basis and same_authors and same_year:
-            decision = "merge"
-            confidence = "high"
-        else:
-            decision = "needs_review"
-            confidence = "medium"
-        if conflicts:
-            if decision == "merge" and "exact_normalized_doi" not in basis:
-                decision = "needs_review"
-            confidence = "medium" if decision == "needs_review" else confidence
-        output.append({
-            "candidate_id": "D" + sha256_bytes((left_id + right_id).encode())[:12],
-            "record_ids": [left["record_id"], right["record_id"]],
-            "input_ids": [left["input_id"], right["input_id"]],
-            "basis": basis,
-            "recommended_decision": decision,
-            "confidence": confidence,
-            "conflicts": conflicts,
-            "field_gaps": candidate_field_gaps(left, right),
-            "note": "Candidate only; inspect source evidence before merging. Version relations require explicit evidence.",
-        })
-    return output, truncated_groups
+        records.extend(loaded)
+        sources.append(dict(role="library", path=str(path), sha256=digest, records=len(loaded)))
+    return records, sources, problems
 
 
 def inspect_command(args):
-    protected_inputs = args.manuscript + args.library
-    if any(same_path(args.out, path) for path in protected_inputs):
-        raise ValueError("Refusing to overwrite an input with the audit JSON")
-    records = []
-    inputs = []
-    parse_warnings = []
+    if any(same_path(args.out, p) for p in args.manuscript + args.library):
+        raise ValueError("Refusing to overwrite input")
+    records, inputs, issues = read_catalog(args.library)
+    partial_read = bool(issues)
     key_index = defaultdict(list)
-    for library_index, library in enumerate(args.library):
-        loaded, digest = load_library(library, library_index)
-        if not loaded and Path(library).stat().st_size > 0:
-            parse_warnings.append({"type": "no_records_parsed", "path": str(library), "note": "The nonempty library yielded zero records; verify its actual format."})
-        records.extend(loaded)
-        inputs.append({"role": "library", "path": str(library), "sha256": digest, "records": len(loaded)})
-        for record in loaded:
-            key_index[record["input_id"]].append(record["record_id"])
-    all_citations = []
-    all_labels = []
-    for manuscript in args.manuscript:
-        text = read_text(manuscript)
-        digest = sha256_file(manuscript)
-        citations, labels = manuscript_citations(text, manuscript)
-        citations.sort(key=lambda item: (item["line"], item["column"], item["style"]))
-        all_citations.extend(citations)
-        all_labels.extend(labels)
-        inputs.append({"role": "manuscript", "path": str(manuscript), "sha256": digest, "citations": len(citations), "reference_labels": len(labels)})
-    for index, citation in enumerate(all_citations, 1):
-        citation["citation_id"] = "C%04d" % index
-    label_map, label_matches = match_reference_labels(all_labels, records)
-    for match in label_matches:
-        if match["duplicate_label"] or len(match["record_ids"]) != 1:
-            match["note"] = "No automatic numeric resolution: the label is duplicated or lacks a unique normalized-title match."
-    issues = list(parse_warnings)
-    unresolved_identity = False
-    resolved_records = set()
-    for citation in all_citations:
-        resolved = []
-        candidates_for_citation = []
-        if citation["style"] in {"latex", "pandoc"}:
-            for key in citation["keys"]:
-                matches = key_index.get(key, [])
-                if len(matches) == 1:
-                    resolved.extend(matches)
+    for row in records:
+        key_index[row["input_id"]].append(row["record_id"])
+    citations, labels, excluded = [], [], []
+    sections = []
+    for name in args.manuscript:
+        try:
+            text = read_text(name)
+            points, refs, protected, notes = scan(text, name)
+            inputs.append(dict(role="manuscript", path=name, sha256=sha256_file(name),
+                               citations=len(points), reference_labels=len(refs)))
+        except (OSError, UnicodeError) as exc:
+            issues.append(dict(type="manuscript_read_failure", path=name, error=str(exc)))
+            partial_read = True
+            continue
+        citations.extend(points)
+        labels.extend(refs)
+        excluded.extend(protected)
+        issues.extend(notes)
+        sections.append((points, refs))
+    assign_sites(citations)
+    matches, used, possible, unresolved = [], set(), set(), []
+    groups = sections if args.chapter_local else [(citations, labels)]
+    for points, refs in groups:
+        label_map, details = match_reference_labels(refs, records)
+        matches.extend(details)
+        if args.style == "numeric":
+            issues.extend(sequence_issues(points, refs, label_map))
+        by_number = defaultdict(set)
+        for match in details:
+            by_number[match["number"]].update(match["candidate_record_ids"])
+            if match.get("note"):
+                issues.append(dict(type="unresolved_reference_label", **match))
+        for site in points:
+            numeric = site["style"] == "numeric"
+            good, uncertain, links = [], set(), []
+            for token in site["numbers" if numeric else "keys"]:
+                ids = ([label_map[token]] if token in label_map else []) if numeric else key_index.get(token, [])
+                if len(ids) == 1:
+                    good.extend(ids)
+                    links.append(dict(token=token, record_id=ids[0]))
                 else:
-                    unresolved_identity = True
-                    candidates_for_citation.extend(matches)
-                    issues.append({"type": "ambiguous_key" if len(matches) > 1 else "unresolved_key", "citation_id": citation["citation_id"], "key": key, "matches": matches})
-        else:
-            for number in citation["numbers"]:
-                matches = [label_map[number]] if label_map.get(number) else []
-                if len(matches) == 1:
-                    resolved.extend(matches)
-                else:
-                    unresolved_identity = True
-                    issues.append({"type": "unresolved_number", "citation_id": citation["citation_id"], "number": number, "note": "Library export order is not assumed. Supply a uniquely matched numbered bibliography or resolve the numeric identity manually."})
-        citation["resolved_record_ids"] = sorted(set(resolved))
-        citation["unresolved_candidate_record_ids"] = sorted(set(candidates_for_citation))
-        resolved_records.update(resolved)
-    numeric_first = []
-    for citation in all_citations:
-        for number in citation.get("numbers", []):
-            if number not in numeric_first:
-                numeric_first.append(number)
-    if numeric_first and numeric_first != list(range(1, len(numeric_first) + 1)):
-        issues.append({"type": "first_appearance_numbering", "observed": numeric_first, "expected": list(range(1, len(numeric_first) + 1))})
-    used_numbers = sorted({number for citation in all_citations for number in citation.get("numbers", [])})
-    if used_numbers:
-        gaps = sorted(set(range(1, max(used_numbers) + 1)) - set(used_numbers))
-        if gaps:
-            issues.append({"type": "citation_number_gaps", "numbers": gaps})
-    label_numbers = [label["number"] for label in all_labels]
-    duplicates = sorted({number for number in label_numbers if label_numbers.count(number) > 1})
-    if duplicates:
-        issues.append({"type": "duplicate_reference_labels", "numbers": duplicates})
-    if label_numbers:
-        gaps = sorted(set(range(1, max(label_numbers) + 1)) - set(label_numbers))
-        if gaps:
-            issues.append({"type": "reference_label_gaps", "numbers": gaps})
-    for key, matches in sorted(key_index.items()):
-        if len(matches) > 1:
-            issues.append({"type": "duplicate_input_id", "input_id": key, "record_ids": matches})
+                    choices = sorted(by_number[token]) if numeric else ids
+                    uncertain.update(choices)
+                    code = "unresolved_number" if numeric else ("ambiguous_key" if ids else "unresolved_key")
+                    issues.append(dict(type=code, citation_id=site["citation_id"], matches=choices,
+                                       **{"number" if numeric else "key":token}))
+                    unresolved.append(site["citation_id"])
+                    links.append(dict(token=token, record_id=None))
+            site.update(resolved_record_ids=list(dict.fromkeys(good)),
+                        unresolved_candidate_record_ids=sorted(uncertain), links=links)
+            used.update(good)
+            possible.update(uncertain)
+    for key, key_ids in sorted(key_index.items()):
+        if len(key_ids) > 1:
+            issues.append({"type": "duplicate_input_id", "input_id": key, "record_ids": key_ids})
     for record in records:
         missing_core = [name for name in ("title", "authors", "year") if not record[name]]
         if missing_core:
             issues.append({"type": "missing_core_metadata", "record_id": record["record_id"], "input_id": record["input_id"], "fields": missing_core})
-    if unresolved_identity:
-        uncited = []
-        uncited_determination = "unavailable: at least one citation key or number could not be uniquely resolved to a record"
-    else:
-        uncited = [record["record_id"] for record in records if record["record_id"] not in resolved_records]
-        uncited_determination = "complete for resolved key citations and uniquely title-matched numeric labels"
-    candidates, truncated_groups = duplicate_candidates(records)
-    for group in truncated_groups:
-        issues.append({"type": "duplicate_candidate_search_truncated", **group, "note": "Exact DOI/title candidates are still checked; fuzzy title comparison was skipped for this large group."})
-    invalid_dois = [{"record_id": record["record_id"], "input_id": record["input_id"], "value": record["doi"]} for record in records if record["doi"] and not record["doi_syntax_valid"]]
-    for item in invalid_dois:
-        issues.append({"type": "invalid_doi_syntax", **item})
-    report = {
-        "schema_version": "1.0",
-        "status": "completed",
-        "scope_limit": "Textual inventory only. DOI syntax and metadata checks do not prove existence or claim support. Author-year citations and Office fields require separate review.",
-        "inputs": inputs,
-        "counts": {"references": len(records), "citations": len(all_citations), "reference_labels": len(all_labels), "duplicate_candidates": len(candidates), "issues": len(issues)},
-        "references": records,
-        "citations": all_citations,
-        "reference_labels": all_labels,
-        "reference_label_matches": label_matches,
-        "uncited_record_ids": uncited,
-        "uncited_determination": uncited_determination,
-        "duplicate_candidates": candidates,
-        "issues": issues,
-    }
+    candidates, large = duplicate_candidates(records)
+    for group in large:
+        issues.append({"type":"duplicate_candidate_search_truncated", **group})
+    for record in records:
+        if record["doi"] and not record["doi_syntax_valid"]:
+            issues.append(dict(type="invalid_doi_syntax", record_id=record["record_id"], value=record["doi"]))
+    unassigned = {r["record_id"] for r in records} - used - possible
+    incomplete = partial_read or bool(unresolved) or any(i["type"] in {
+        "author_year_requires_review","ambiguous_brackets","invalid_numeric_range",
+        "unterminated_protected_block","unparsed_bibliography_line","unresolved_reference_label"
+    } for i in issues)
+    covered = bool(args.manuscript) and not incomplete
+    determination = ("not_applicable: library only" if not args.manuscript else
+                     "complete within recognized styles" if covered else "partial: retain all uncertain records")
+    status = "failed" if not records else ("partial" if incomplete else "completed")
+    report = dict(schema_version="2.0", status=status, inputs=inputs,
+                  scope_limit="Text inventory only. Author-year, fields, versions and claim support require review.",
+                  counts=dict(references=len(records), citations=len(citations), reference_labels=len(labels),
+                              duplicate_candidates=len(candidates), issues=len(issues)),
+                  references=records, citations=citations, exclusions=excluded,
+                  reference_labels=labels, reference_label_matches=matches,
+                  used_record_ids=sorted(used), possible_record_ids=sorted(possible-used),
+                  uncited_record_ids=sorted(unassigned) if covered else [],
+                  unknown_usage_record_ids=[] if covered else sorted(unassigned),
+                  uncited_determination=determination, unresolved_ids=sorted(set(unresolved)),
+                  duplicate_candidates=candidates, duplicate_groups=large, issues=issues)
     write_json(args.out, report)
-    print(json.dumps({"status": "completed", "out": str(args.out), "counts": report["counts"]}, ensure_ascii=False))
-    return 0
+    print(json.dumps(dict(status=status, out=args.out, counts=report["counts"]), ensure_ascii=False))
+    return 2 if not records else 0
 
 
 def load_mapping(path):
@@ -842,102 +143,282 @@ def load_mapping(path):
     return result
 
 
-def remap_command(args):
-    source = Path(args.manuscript)
-    target = Path(args.out)
-    report_path = Path(args.report)
-    mapping_path = Path(args.mapping)
-    protected = (source, mapping_path)
-    if any(same_path(target, path) or same_path(report_path, path) for path in protected):
-        raise ValueError("Refusing to overwrite the manuscript or mapping; choose distinct output paths")
-    if same_path(target, report_path):
-        raise ValueError("The revised manuscript and change report must have distinct paths")
-    mapping = load_mapping(mapping_path)
-    had_bom = source.read_bytes().startswith(b"\xef\xbb\xbf")
-    text = read_text(source)
-    output_lines = []
+
+def split_eol(line):
+    body = line.rstrip("\r\n")
+    return body, line[len(body):]
+
+
+def reorder(lines, refs, mapping, survivors):
+    """Move whole entries while leaving separator blank lines and terminal EOL in their slots."""
+    groups = defaultdict(list)
+    for ref in refs:
+        groups[ref["region"]].append(ref)
+    for block in reversed(list(groups.values())):
+        payload, slots = [], []
+        for index, ref in enumerate(block):
+            first, stop = ref["line"]-1, ref["end_line"]
+            next_start = block[index+1]["line"]-1 if index+1 < len(block) else stop
+            entry = lines[first:stop]
+            entry[-1], ending = split_eol(entry[-1])
+            slots.append(ending + "".join(lines[stop:next_start]))
+            target = mapping[ref["number"]]
+            if target not in survivors or survivors[target] == ref["number"]:
+                payload.append((target, "".join(entry)))
+        payload.sort(key=lambda pair: pair[0])
+        if not payload:
+            raise ValueError("A bibliography region would be empty; consolidate manually")
+        slots = slots[:len(payload)-1] + slots[-1:]
+        lines[block[0]["line"]-1:block[-1]["end_line"]] = [
+            text + sep for (_, text), sep in zip(payload, slots)]
+
+
+def render(text, points, refs, mapping, survivors):
+    lines = text.splitlines(keepends=True)
+    edits = defaultdict(list)
+    for site in points:
+        if site["style"] != "numeric":
+            continue
+        old, raw = site["numbers"], site["raw"]
+        mapped = [mapping[number] for number in old]
+        if mapped == old:
+            continue
+        new = raw[0] + compress_numbers(mapped) + raw[-1]
+        edits[site["line"]].append((site["column"]-1, raw, new))
+    for ref in refs:
+        n, col = ref["line"], ref["column"]-1
+        old = lines[n-1][col:col+ref["width"]]
+        new = mapping[ref["number"]]
+        if new != ref["number"]:
+            value = str(new)
+            if old[0] in "０１２３４５６７８９":
+                value = value.translate(str.maketrans("0123456789", "０１２３４５６７８９"))
+            edits[n].append((col, old, value))
     changes = []
-    observed = set()
-    fenced = False
-    fence_marker = ""
-    reference_level = None
-    for line_number, line in enumerate(text.splitlines(keepends=True), 1):
-        stripped = line.lstrip()
-        fence = re.match(r"^(```+|~~~+)", stripped)
-        if fence:
-            marker = fence.group(1)[0] * 3
-            if not fenced:
-                fenced = True
-                fence_marker = marker
-            elif stripped.startswith(fence_marker):
-                fenced = False
-            output_lines.append(line)
-            continue
-        if fenced:
-            output_lines.append(line)
-            continue
-        if re.match(r"^\\begin\{thebibliography\}", stripped):
-            reference_level = 0
-        elif re.match(r"^\\end\{thebibliography\}", stripped):
-            reference_level = None
-        heading = heading_info(line)
-        if heading:
-            level, title = heading
-            if is_reference_heading(title):
-                reference_level = level
-            elif reference_level is not None and level <= reference_level:
-                reference_level = None
-        in_references = reference_level is not None
-        original = line
-        latex_spans = [match.span() for match in LATEX_CITE_RE.finditer(line)]
+    for n, spans in sorted(edits.items()):
+        original = line = lines[n-1]
+        for col, old, new in sorted(spans, reverse=True):
+            if line[col:col+len(old)] != old:
+                raise ValueError("Citation span mismatch at line %d" % n)
+            line = line[:col] + new + line[col+len(old):]
+        changes.append(dict(line=n, before=original.rstrip("\r\n"), after=line.rstrip("\r\n"),
+                            eol=split_eol(original)[1]))
+        lines[n-1] = line
+    reorder(lines, refs, mapping, survivors)
+    return "".join(lines), changes
 
-        def replace_numeric(match):
-            if any(start < match.end() and end > match.start() for start, end in latex_spans):
-                return match.group(0)
-            numbers = numeric_parts(match.group(2))
-            observed.update(numbers)
-            missing = [number for number in numbers if number not in mapping]
-            if missing:
-                raise ValueError("Line %d has numbers missing from explicit mapping: %s" % (line_number, missing))
-            mapped = [mapping[number] for number in numbers]
-            return match.group(1) + compress_numbers(mapped) + match.group(3)
 
-        line = NUMERIC_RE.sub(replace_numeric, line)
-        label = re.match(r"^(\s*)(\d+)([.、\)])(\s+)(.*)$", line) if in_references else None
-        if label and not line.lstrip().startswith("["):
-            old = int(label.group(2))
-            observed.add(old)
-            if old not in mapping:
-                raise ValueError("Line %d has a reference label missing from mapping: %d" % (line_number, old))
-            line = label.group(1) + str(mapping[old]) + label.group(3) + label.group(4) + label.group(5)
-        if line != original:
-            changes.append({"line": line_number, "before": original.rstrip("\r\n"), "after": line.rstrip("\r\n")})
-        output_lines.append(line)
-    unused = sorted(set(mapping) - observed)
-    atomic_write_text(target, "".join(output_lines), "utf-8-sig" if had_bom else "utf-8")
-    many_to_one = sorted({new for new in mapping.values() if list(mapping.values()).count(new) > 1})
-    report = {
-        "schema_version": "1.0",
-        "status": "completed",
-        "input": str(source),
-        "input_sha256": sha256_file(source),
-        "output": str(target),
-        "output_sha256": sha256_file(target),
-        "utf8_bom_preserved": had_bom,
-        "mapping": {str(old): new for old, new in sorted(mapping.items())},
-        "observed_numbers": sorted(observed),
-        "unused_mapping_keys": unused,
-        "many_to_one_targets": many_to_one,
-        "changed_lines": len(changes),
-        "changes": changes,
-        "warnings": [
-            "Inspect the diff. Numeric-looking brackets outside citations can be matched; fenced code blocks are skipped.",
-            "Reference entries are relabeled but not physically reordered or merged. Number-dot labels are handled only inside explicit reference headings. Rebuild the final list and verify all cross-references.",
-            "Many-to-one mappings require manual consolidation of duplicate bibliography entries.",
-        ],
-    }
-    write_json(args.report, report)
-    print(json.dumps({"status": "completed", "out": str(target), "report": str(args.report), "changed_lines": len(changes)}, ensure_ascii=False))
+def check_transition(old_sites, new_sites, mapping, old_ids, new_ids, aliases):
+    if len(old_sites) != len(new_sites):
+        raise ValueError("Citation count changed during remap")
+    pairs = []
+    for old, new in zip(old_sites, new_sites):
+        pair = dict(before_id=old["citation_id"], after_id=new["citation_id"],
+                    before=old["raw"], after=new["raw"], source=old["source"],
+                    before_line=old["line"], after_line=new["line"])
+        if old["style"] != new["style"]:
+            raise ValueError("Citation type changed")
+        if old["style"] == "numeric":
+            if {mapping[n] for n in old["numbers"]} != set(new["numbers"]):
+                raise ValueError("Unexpected citation membership after remap")
+            if old_ids is not None:
+                before = [old_ids[n] for n in old["numbers"]]
+                after = [new_ids[n] for n in new["numbers"]]
+                if {aliases.get(x, x) for x in before} != set(after):
+                    raise ValueError("Citation switched record")
+                pair.update(records_before=before, records_after=after)
+        elif old["raw"] != new["raw"]:
+            raise ValueError("Key citation changed")
+        elif old_ids is not None:
+            pair.update(records_before=old["key_records"], records_after=old["key_records"])
+        pairs.append(pair)
+    return pairs
+
+
+def verify_keys(sites, records):
+    by_key = defaultdict(list)
+    for record in records:
+        by_key[record["input_id"]].append(record["record_id"])
+    for site in sites:
+        if site["style"] == "numeric":
+            continue
+        if not site["keys"] or any(len(by_key[k]) != 1 for k in site["keys"]):
+            raise ValueError("Unresolved key citation on line %d" % site["line"])
+        site["key_records"] = [by_key[k][0] for k in site["keys"]]
+
+
+def remap_command(args):
+    source, target = Path(args.manuscript), Path(args.out)
+    auto = args.mapping == "auto"
+    protected = [source, target, args.report] + ([] if auto else [args.mapping])
+    distinct(protected)
+    if any(same_path(p, lib) for p in (target, args.report) for lib in args.library):
+        raise ValueError("Cannot overwrite library")
+    digest = sha256_file(source)
+    bom = source.read_bytes().startswith(b"\xef\xbb\xbf")
+    text = read_text(source)
+    sites, refs, excluded, notes = scan(text, source)
+    assign_sites(sites)
+    if any(n["type"] in {"invalid_numeric_range", "unterminated_protected_block"} for n in notes):
+        raise ValueError("Unsafe manuscript structure: " + str(notes))
+    if len({r["region"] for r in refs}) > 1:
+        raise ValueError("Multiple lists: use join for independently numbered chapters")
+    order = first_numbers(sites)
+    numbers = [r["number"] for r in refs]
+    if len(set(numbers)) != len(numbers):
+        raise ValueError("Duplicate source labels: disambiguate identities first")
+    observed = set(order+numbers)
+    if auto:
+        if not order or (refs and set(numbers) != set(order)) or notes:
+            raise ValueError("Automatic numbering needs unambiguous sites and a closed list")
+        mapping, data = {n:i for i,n in enumerate(order,1)}, {}
+    else:
+        data, mapping = load_json(args.mapping), load_mapping(args.mapping)
+        if data.get("input_sha256", digest) != digest:
+            raise ValueError("Mapping is bound to a different manuscript snapshot")
+    if observed - set(mapping):
+        raise ValueError("Missing mapping for " + str(sorted(observed-set(mapping))))
+    counts = Counter(mapping[n] for n in observed)
+    many = sorted(n for n, count in counts.items() if count > 1)
+    survivors = {}
+    for new, decision in data.get("merges", {}).items():
+        if (not isinstance(decision, dict) or not isinstance(decision.get("reason"), str)
+                or not decision["reason"].strip() or type(decision.get("keep_old")) is not int
+                or int(new) not in many or decision.get("keep_old") not in numbers
+                or mapping[decision["keep_old"]] != int(new)):
+            raise ValueError("Invalid or unexplained merge decision")
+        survivors[int(new)] = decision["keep_old"]
+    records, old_ids, aliases = [], None, {}
+    if args.library:
+        records, _, errors = read_catalog(args.library)
+        verify_keys(sites,records)
+        old_ids, _ = match_reference_labels(refs, records)
+        if errors or set(old_ids) != observed or set(many) != set(survivors) or notes:
+            raise ValueError("Verify all source identities, protected regions and merge decisions before remap")
+        indexed = {r["record_id"]:r for r in records}
+        for target_number in survivors:
+            group = [indexed[old_ids[n]] for n in numbers if mapping[n] == target_number]
+            for key in ("doi","pmid","arxiv"):
+                if len({r[key] for r in group if r[key]}) > 1:
+                    raise ValueError("Resolve conflicting identifiers before consolidation: " + key)
+            if len({r["record_id"] for r in group}) > 1:
+                decision = data["merges"][str(target_number)]
+                if not decision.get("evidence") or not decision.get("reviewed_record_ids") or (
+                        set(decision["reviewed_record_ids"]) != {r["record_id"] for r in group}):
+                    raise ValueError("Distinct records require group-level evidence and reviewed_record_ids")
+        for n in numbers:
+            if mapping[n] in survivors:
+                aliases[old_ids[n]] = old_ids[survivors[mapping[n]]]
+        if any(aliases.get(r,r) != r for site in sites for r in site.get("key_records",[])):
+            raise ValueError("A merged record is still cited by key; reconcile keys before numbering")
+    result, changes = render(text, sites, refs, mapping, survivors)
+    after, final_refs, protected_after, warnings = scan(result, target)
+    assign_sites(after)
+    if [(e["kind"], e["raw"]) for e in excluded if not any(r["line"] <= e["line"] <= r["end_line"] for r in refs)] != [
+            (e["kind"], e["raw"]) for e in protected_after if not any(r["line"] <= e["line"] <= r["end_line"] for r in final_refs)]:
+        raise ValueError("A protected region changed")
+    expected = sorted(mapping[n] for n in numbers if mapping[n] not in survivors or survivors[mapping[n]] == n)
+    if [r["number"] for r in final_refs] != expected:
+        raise ValueError("Rebuilt list lost an entry or boundary")
+    new_ids, _ = match_reference_labels(final_refs, records)
+    if args.library and set(new_ids) != set(expected):
+        raise ValueError("Final bibliography is ambiguous")
+    pairs = check_transition(sites, after, mapping, old_ids, new_ids, aliases)
+    warnings.extend(sequence_issues(after, final_refs, new_ids))
+    if set(many) != set(survivors):
+        warnings.append(dict(type="merge_decisions_required", targets=many))
+    if refs and set(first_numbers(after)) != set(expected):
+        warnings.append(dict(type="incomplete_reference_list"))
+    if (auto or args.library) and warnings:
+        raise ValueError("Final checks failed: " + str(warnings))
+    encoding = "utf-8-sig" if bom else "utf-8"
+    if sha256_file(source) != digest:
+        raise ValueError("Manuscript changed during processing")
+    atomic_write_text(target, result, encoding)
+    if target.read_bytes() != result.encode(encoding):
+        raise ValueError("Read-back bytes differ from approved edits")
+    status = "partial" if warnings else "completed"
+    write_json(args.report, dict(schema_version="2.0", status=status, input=str(source), input_sha256=digest,
+               output=str(target), output_sha256=sha256_file(target), mapping=mapping, observed_numbers=sorted(observed),
+               unused_mapping_keys=sorted(set(mapping)-observed), many_to_one_targets=many,
+               merges=data.get("merges", {}), references_before=numbers, references_after=expected,
+               changed_lines=len(changes), changes=changes, citation_transitions=pairs, exclusions=excluded,
+               identity_checked=bool(args.library), warnings=warnings, utf8_bom_preserved=bom))
+    print(json.dumps(dict(status=status, identity_checked=bool(args.library), out=str(target), report=args.report)))
+    return 0
+
+
+def conversion_command(args):
+    from convert_refs import convert
+    return convert(args, read_catalog)
+
+
+def join_command(args):
+    """Consolidate independent, terminal chapter lists by verified library identity."""
+    distinct([*args.manuscript, args.out, args.report, *args.library])
+    records, sources, problems = read_catalog(args.library)
+    if problems:
+        raise ValueError("Repair libraries before joining chapters")
+    texts, entries, global_ids, transitions, local_maps = [], {}, {}, [], []
+    ending = None
+    for chapter in args.manuscript:
+        text = read_text(chapter)
+        points, refs, _, notes = scan(text, chapter)
+        verify_keys(points,records)
+        assign_sites(points)
+        by_label, _ = match_reference_labels(refs, records)
+        if (notes or not refs or len({r["region"] for r in refs}) != 1
+                or set(first_numbers(points)) != set(by_label) or len(by_label) != len(refs)):
+            raise ValueError("Chapter requires one closed, unambiguous list: " + chapter)
+        lines = text.splitlines(keepends=True)
+        if "".join(lines[refs[-1]["end_line"]:]).strip():
+            raise ValueError("Only terminal reference lists are supported")
+        idx = refs[0]["line"]-2
+        while idx >= 0 and not lines[idx].strip():
+            idx -= 1
+        if idx < 0:
+            raise ValueError("Missing bibliography heading")
+        heading = heading_info(lines[idx])
+        if not is_reference_heading(heading[1] if heading else lines[idx].strip()):
+            raise ValueError("Cannot isolate chapter bibliography")
+        if ending is None:
+            ending = split_eol(lines[idx])[1] or "\n"
+            title = lines[idx]
+        mapping = {}
+        for number in first_numbers(points):
+            rid = by_label[number]
+            mapping[number] = global_ids.setdefault(rid, len(global_ids)+1)
+        for ref in refs:
+            n = ref["number"]
+            block = "".join(lines[ref["line"]-1:ref["end_line"]])
+            col = ref["column"]-1
+            block = block[:col]+str(mapping[n])+block[col+ref["width"]:]
+            rid = by_label[n]
+            if rid in entries and entries[rid].strip()!=block.strip():
+                raise ValueError("Conflicting chapter labels for one work; reconcile metadata first")
+            entries[rid] = block
+        body, changes = render("".join(lines[:idx]), points, [], mapping, {})
+        texts.append(body)
+        transitions.append((points,mapping,by_label))
+        local_maps.append(dict(source=chapter,input_sha256=sha256_file(chapter),mapping=mapping,changes=changes))
+    output = ending.join(texts)+ending+title+"".join(entries[r].rstrip("\r\n")+ending for r in global_ids)
+    final, labels, _, notes = scan(output, args.out)
+    assign_sites(final)
+    ids, _ = match_reference_labels(labels, records)
+    if (notes or sequence_issues(final, labels, ids) or
+            ids != {num:rid for rid,num in global_ids.items()} or len(final)!=sum(len(t[0]) for t in transitions)):
+        raise ValueError("Joint list failed final consistency checks")
+    assign_sites([site for points, _, _ in transitions for site in points])
+    offset = 0
+    for info, (points,mapping,by_label) in zip(local_maps,transitions):
+        info["citation_transitions"] = check_transition(points, final[offset:offset+len(points)],mapping,by_label,ids,{})
+        offset += len(points)
+    atomic_write_text(args.out,output)
+    if read_text(args.out)!=output:
+        raise ValueError("Joint output changed")
+    write_json(args.report,dict(status="completed",libraries=sources,chapters=local_maps,identities=global_ids,
+                                output=args.out,output_sha256=sha256_file(args.out)))
+    print(json.dumps(dict(status="completed", chapters=len(texts),references=len(global_ids))))
     return 0
 
 
@@ -945,16 +426,31 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     inspect_parser = subparsers.add_parser("inspect", help="Inventory citations, references, issues, and duplicate candidates")
-    inspect_parser.add_argument("--manuscript", action="append", required=True, help="UTF-8 Markdown/text manuscript; repeatable")
+    inspect_parser.add_argument("--manuscript", action="append", default=[], help="UTF-8 Markdown/text manuscript; repeatable")
     inspect_parser.add_argument("--library", action="append", required=True, help="BibTeX, RIS, EndNote XML, or JSON library; repeatable")
     inspect_parser.add_argument("--out", required=True, help="Audit JSON output")
+    inspect_parser.add_argument("--chapter-local", action="store_true", help="Each manuscript has an independent list")
+    inspect_parser.add_argument("--style", choices=["numeric","other"], default="numeric")
     inspect_parser.set_defaults(function=inspect_command)
     remap_parser = subparsers.add_parser("remap", help="Apply an explicit numeric citation map without overwriting input")
     remap_parser.add_argument("--manuscript", required=True, help="UTF-8 Markdown/text manuscript")
-    remap_parser.add_argument("--mapping", required=True, help="JSON old-to-new number mapping")
+    remap_parser.add_argument("--mapping", required=True, help="JSON old-to-new number mapping, or auto")
     remap_parser.add_argument("--out", required=True, help="Distinct revised manuscript path")
     remap_parser.add_argument("--report", required=True, help="Change report JSON")
+    remap_parser.add_argument("--library", action="append", default=[], help="Require record-level identity verification")
     remap_parser.set_defaults(function=remap_command)
+    job = subparsers.add_parser("join", help="Combine chapters with independent terminal lists")
+    job.add_argument("--manuscript", action="append", required=True)
+    job.add_argument("--library", action="append", required=True)
+    job.add_argument("--out", required=True)
+    job.add_argument("--report", required=True)
+    job.set_defaults(function=join_command)
+    convert = subparsers.add_parser("convert", help="Export and compare core fields by record ID")
+    convert.add_argument("--library", action="append", required=True)
+    convert.add_argument("--expected", help="Independent JSON of expected fields by input key")
+    convert.add_argument("--out", required=True)
+    convert.add_argument("--report", required=True)
+    convert.set_defaults(function=conversion_command)
     return parser
 
 
@@ -963,7 +459,7 @@ def main():
     args = parser.parse_args()
     try:
         return args.function(args)
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError, ET.ParseError) as error:
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, AttributeError, IndexError, ET.ParseError) as error:
         print("citation_tool: " + str(error), file=sys.stderr)
         return 2
 
