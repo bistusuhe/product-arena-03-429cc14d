@@ -86,6 +86,16 @@ def export_json(row):
     for field, tags in TAGS.items():
         if row[field]:
             data[tags[2]] = {"date-parts":[[int(row[field])]]} if field=="year" else row[field]
+    original = row["original_fields"]
+    if Path(row["source"]).suffix.lower() == ".json":
+        issued = original.get("issued")
+        if isinstance(issued,dict) and issued.get("date-parts") and issued["date-parts"][0]:
+            if str(issued["date-parts"][0][0]) != row["year"]:
+                raise ValueError("Contradictory issued date and year for "+row["input_id"])
+            data["issued"] = issued
+        for name in ("abstract","language","ISBN","ISSN","edition","publisher-place","accessed","editor"):
+            if name in original:
+                data[name] = original[name]
     return data
 
 
@@ -152,6 +162,18 @@ def convert(args, read_catalog):
     for row, restored in zip(rows,back):
         key = row["input_id"]
         changes = {}
+        if suffix == ".json" and Path(row["source"]).suffix.lower()==".json":
+            for field in ("issued","abstract","language","ISBN","ISSN","edition","publisher-place","accessed","editor"):
+                if field not in row["original_fields"]:
+                    continue
+                value=row["original_fields"][field]
+                if field=="issued" and not (isinstance(value,dict) and value.get("date-parts")):
+                    continue
+                if value != restored["original_fields"].get(field):
+                    problems.append(dict(id=key,field=field,reason="CSL round-trip mismatch"))
+                    changes[field]="conflict"
+                else:
+                    changes[field]="preserved"
         for field in FIELDS:
             old, new = row[field], restored[field]
             status = "preserved" if old==new else "normalized"

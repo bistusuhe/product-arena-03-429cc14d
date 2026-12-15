@@ -85,6 +85,11 @@ DOI = re.compile(r"10\.\d{4,9}/[^\s<>]+", re.I)
 def protected_lines(lines):
     """Yield masked view plus exclusions. Mask lengths equal original character lengths."""
     fence, close = None, None
+    numeric_links = set()
+    for line in lines:
+        definition = re.match(r"^ {0,3}\[(\d+)\]:\s*\S", line)
+        if definition:
+            numeric_links.add(definition[1])
     for index, full in enumerate(lines, 1):
         line = full.rstrip("\r\n")
         mask, excluded = list(line), []
@@ -101,7 +106,7 @@ def protected_lines(lines):
         elif not close and FENCE.match(line):
             fence = FENCE.match(line)[1]
             hide(0, len(line), "fence")
-        elif re.match(r"^\s*(?:\[[^]]+\]:|%)", line):
+        elif re.match(r"^\s*(?:\[(?!\^)[^]]+\]:|%)", line):
             hide(0, len(line), "definition_or_comment")
         else:
             pos = 0
@@ -130,6 +135,13 @@ def protected_lines(lines):
                     pos = match.end()
                     if match.lastgroup == "latex" and CITE.fullmatch(match.group()):
                         continue
+                    if match.lastgroup == "link":
+                        # Two adjacent numbers are not a Markdown reference link
+                        # unless the document actually defines that destination.
+                        adjacent = re.fullmatch(r"\[\d+\]\[(\d+)\]",match.group())
+                        if adjacent and adjacent[1] not in numeric_links:
+                            pos = match.start()+match.group().index("]")+1
+                            continue
                     hide(start, pos, match.lastgroup)
                 else:
                     closing = ("\\end{" + match[1] + "}" if kind == "env" else
@@ -169,6 +181,11 @@ def scan(text, source):
             elif reflevel is not None:
                 active, region = None, region+1
                 continue
+        if reflevel is not None and re.match(r"^\s*\[\^[^]]+\]:",visible):
+            issues.append(dict(type="unparsed_bibliography_line",source=str(source),line=n,
+                               reason="footnote_in_bibliography_requires_boundary_review"))
+            active=None
+            continue
         if reflevel is not None:
             lab = LABEL.match(line) if visible.strip() else None
             if lab:
@@ -211,7 +228,8 @@ def scan(text, source):
                 continue
             capture(m, "numeric", numbers=numbers)
         for m in CANDIDATE_YEAR.finditer("".join(mask)):
-            issues.append(dict(type="author_year_requires_review", source=str(source), line=n, raw=m.group()))
+            issues.append(dict(type="author_year_requires_review", source=str(source), line=n,
+                               column=m.start()+1, section=section, raw=m.group()))
     if opened:
         issues.append(dict(type="unterminated_protected_block", source=str(source)))
     citations.sort(key=lambda c: (c["line"], c["column"]))
@@ -265,6 +283,13 @@ def match_reference_labels(labels, records):
                 problems.append("author")
             if not exact:
                 problems.append("title_requires_confirmation")
+            elif row["venue"]:
+                # Only infer a venue from an explicit Title. Venue, YYYY pattern.
+                # Abbreviations and aliases require review, never automatic replacement.
+                rest = [v.strip() for v in parts[normalized_parts.index(title)+1:] if v.strip()]
+                venue = re.match(r"^([^,，]+)[,，]\s*(?:18|19|20|21)\d\d\b",rest[0]) if rest else None
+                if venue and normalized_text(venue[1]) != normalized_text(row["venue"]):
+                    problems.append("venue_requires_confirmation")
             if not (exact_doi or (first_author and row["year"] in years)):
                 problems.append("insufficient_corroboration")
             if problems:

@@ -268,6 +268,55 @@ class Workflow(unittest.TestCase):
         self.assertIn("excerpt_not_found",[e["error"] for e in errors])
         self.assertIn("citation_anchor_mismatch",[e["error"] for e in errors])
 
+    def test_adjacent_brackets_and_footnote_body_follow_reorder(self):
+        text="B [2]. A [1]. More [2][1]. Note[^s].\n[^s]: More [2].\n"+REFS
+        revised=self.remap(text)
+        self.assertIn("More [1][2]. Note[^s].\n[^s]: More [1].",revised)
+        self.assertEqual(len(load_json(self.report)["citation_transitions"]),5)
+        self.assertEqual(self.remap(revised),revised)
+        self.assertIn("[2][1]",self.remap("[1]: https://example.org\nLink [2][1].\n"+RAW))
+
+    def test_narrative_unique_or_ambiguous(self):
+        q=self.inspect("Li (2022) reports.",self.lib,"--style","other")
+        self.assertEqual(q["citations"][0]["resolved_record_ids"],[q["references"][0]["record_id"]])
+        lib=self.file("other.json",[A,dict(A,id="c",title="Another work")])
+        for value in ("Li (2022)", "Li (2022a)", "Li and Yu (2023)"):
+            a=self.inspect(value,lib,"--style","other")
+            self.assertFalse(a["used_record_ids"])
+            self.assertFalse(a["uncited_record_ids"])
+
+    def test_venue_conflict(self):
+        lib=self.file("library.json",[dict(A,journal="Journal One")])
+        result=self.inspect("A [1].\n# References\n[1] Li. Alpha Study. Journal Two, 2022.\n",lib)
+        self.assertEqual(result["status"],"partial")
+        self.assertIn("venue_requires_confirmation",result["reference_label_matches"][0]["conflicts"][0]["reasons"])
+
+    def test_arxiv_base_only_suggests_review(self):
+        data=[dict(A,arxiv="2212.01234v1"),dict(B,arxiv="2212.01234v2")]
+        a=self.inspect(None,self.file("versions.json",data))
+        self.assertEqual(len(a["duplicate_candidates"]),1)
+        self.assertEqual(a["duplicate_candidates"][0]["recommended_decision"],"needs_review")
+        self.assertIn("shared_arxiv_base",a["duplicate_candidates"][0]["basis"])
+
+    def test_csl_date_and_abstract(self):
+        row=dict(A,issued={"date-parts":[[2022,4,7]]},abstract="A short summary")
+        target=self.out/"csl.json"
+        self.invoke("convert","--library",self.file("source.json",[row]),"--out",target,"--report",self.report)
+        for key in ("issued","abstract"):
+            self.assertEqual(load_json(target)[0][key],row[key])
+            self.assertEqual(load_json(self.report)["records"][0]["fields"][key],"preserved")
+
+    def test_claim_review_against_current_draft(self):
+        audit=self.inspect("An introduction. Rate 9% [@a].")
+        sites={c["citation_id"]:c for c in audit["citations"]}
+        cid=next(iter(sites))
+        claims=[dict(claim_id="Q1",text="Rate 6%",links=[dict(citation_id=cid)])]
+        warnings=[]
+        evidence.review_claims(audit,claims,sites,self.root,warnings)
+        self.assertIn("claim_text_not_at_citation",[w["warning"] for w in warnings])
+        self.assertIn("sentence_without_claim_or_disposition",[w["warning"] for w in warnings])
+        self.assertEqual(evidence.percentages("6.00％"),evidence.percentages("6%"))
+
     def test_contract_and_source_roles(self):
         schema = {"type":"object","required":["primary_artifacts","text"],"properties":{
             "primary_artifacts":{"type":"array","minItems":1},"text":{"type":"string","minLength":1}}}

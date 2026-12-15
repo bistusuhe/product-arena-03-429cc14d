@@ -1,6 +1,8 @@
 """Generate and check evidence rows, never infer semantic support from metadata."""
 import argparse
 import json
+import re
+from decimal import Decimal
 from pathlib import Path
 from ref_core import load_json, sha256_file, read_text, write_json, distinct
 
@@ -25,6 +27,61 @@ def template(audit, case_id):
     actions[ACTIONS[-1]].update(scope_count=len(rows), unresolved_ids=[s+"/"+r for s,r in sorted(pairs(audit))])
     return dict(case_id=case_id, input_snapshots=audit["inputs"], actions=actions,
                 claims=[], checks=rows, source_checks=[], changes=[], uncertainties=[])
+
+
+def review_claims(audit, claims, sites, input_dir, warnings):
+    """Flag stale verbatim quotes and unlisted sentences independently of the declared pair count."""
+    from citation_text import heading_info, is_reference_heading, protected_lines
+    from collections import defaultdict
+    manuscripts = {}
+    for item in audit["inputs"]:
+        if item["role"] != "manuscript":
+            continue
+        path = Path(item["path"])
+        if not path.is_absolute() and not path.is_file():
+            path = input_dir/path
+        if path.is_file() and path.suffix.lower() in {".md",".txt",".markdown"}:
+            manuscripts[str(item["path"])] = read_text(path).splitlines()
+    if not manuscripts:
+        return
+    by_line = defaultdict(list)
+    # Require a match on the cited line, not at a different mention with the same key.
+    for claim in claims:
+        raw = claim.get("manuscript_text") or claim["text"]
+        linked = [sites[l["citation_id"]] for l in claim["links"] if l["citation_id"] in sites]
+        if linked:
+            locs = {(c["source"],c["line"]) for c in linked}
+        else:
+            locs = {(s,i) for s,lines in manuscripts.items() for i,line in enumerate(lines,1) if raw in line}
+        if not locs or (not linked and len(locs)>1):
+            warnings.append(dict(path="claims",warning="unanchored_or_ambiguous_claim",claim_id=claim["claim_id"]))
+        for source,n in sorted(locs):
+            lines=manuscripts.get(source,[])
+            if 1 <= n <= len(lines) and raw and raw in lines[n-1]:
+                by_line[source,n].append(raw)
+            else:
+                warnings.append(dict(path=source,line=n,warning="claim_text_not_at_citation",
+                                     claim_id=claim["claim_id"]))
+    skip = {(r["source"],n) for r in audit.get("reference_labels",[])
+            for n in range(r["line"],r["end_line"]+1)}
+    for source, lines in manuscripts.items():
+        for n,(visible,_,_) in enumerate(protected_lines(lines),1):
+            if (source,n) in skip or heading_info(visible) or is_reference_heading(visible):
+                continue
+            # Only signal gaps. Headings, captions and multi-sentence paraphrases need human judgment.
+            for sentence in re.finditer(r".+?(?:[。！？!?]|(?<!\d)\.(?=\s|$)|$)",visible):
+                if not re.search(r"[^\W\d_]",sentence.group()):
+                    continue
+                text=lines[n-1][sentence.start():sentence.end()]
+                if not any(raw in text or text.strip() in raw for raw in by_line[source,n]):
+                    warnings.append(dict(path=source,line=n,column=sentence.start()+1,
+                                         warning="sentence_without_claim_or_disposition"))
+
+
+def percentages(text):
+    # Deliberately limited to explicit decimal percentages. Never infer unit conversion.
+    return {Decimal(value) for value in re.findall(
+        r"(?<![\d.,])([+-]?[0-9]+(?:\.[0-9]+)?)\s*[%％]",text.replace("−","-"))}
 
 
 def validate(audit, mapping, case_id, errors, warnings, input_dir, output_dir, status):
@@ -69,6 +126,7 @@ def validate(audit, mapping, case_id, errors, warnings, input_dir, output_dir, s
                 fail("invalid_claim_link", link=key)
             planned.add(key)
     if action["status"] == "completed":
+        review_claims(audit,mapping["claims"],sites,input_dir,warnings)
         if {x[1:] for x in planned} != expected or audit.get("unresolved_ids"):
             fail("incomplete_citation_coverage")
         if audit["status"] != "completed":
@@ -78,6 +136,7 @@ def validate(audit, mapping, case_id, errors, warnings, input_dir, output_dir, s
     if action["scope_count"] != len(planned) or action["processed_count"] != len(checks):
         fail("pair_count_mismatch")
     texts, hashes = {}, {}
+    claim_values = {c["claim_id"]:percentages(c["text"]) for c in mapping["claims"]}
     if mapping.get("input_snapshots") != audit["inputs"]:
         fail("snapshot_list_differs_from_audit")
     for item in audit["inputs"]:
@@ -102,6 +161,12 @@ def validate(audit, mapping, case_id, errors, warnings, input_dir, output_dir, s
             fail("missing_uncovered_part", link=key)
         if row["support"] != "not_verifiable" and not row["evidence"]:
             fail("missing_evidence", link=key)
+        if row["support"] == "supported" and claim_values.get(key[0]):
+            supplied=percentages(" ".join(ev.get("excerpt","") for ev in row["evidence"]))
+            missing=claim_values[key[0]] - supplied
+            if missing:
+                warnings.append(dict(path="checks",link=key,warning="percent_value_requires_review",
+                                     absent_from_excerpt=[str(n)+"%" for n in sorted(missing)]))
         for ev in row["evidence"]:
             if not ev.get("locator") or not ev.get("excerpt","").strip():
                 fail("missing_locator_or_excerpt", link=key)

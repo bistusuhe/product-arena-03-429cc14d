@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 import json
+import re
 from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
@@ -11,7 +12,7 @@ import xml.etree.ElementTree as ET
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from ref_core import (atomic_write_text, distinct, duplicate_candidates, load_json, load_library,
+from ref_core import (atomic_write_text, distinct, duplicate_candidates, load_json, load_library, normalized_text,
                       read_text, same_path, sha256_file, write_json)
 from citation_text import (assign_sites, compress_numbers, first_numbers, heading_info,
                            is_reference_heading, match_reference_labels, scan, sequence_issues)
@@ -30,6 +31,47 @@ def read_catalog(paths):
     return records, sources, problems
 
 
+def narrative_citations(text, source, points, notes, records, index):
+    """Narrow author-year route. Multi-author groups, suffixes and collisions stay unresolved."""
+    by_name=defaultdict(list)
+    for row in records:
+        if row["normalized_authors"] and row["year"]:
+            by_name[row["normalized_authors"][0],row["year"]].append(row)
+    lines=text.splitlines()
+    remaining=[]
+    for note in notes:
+        raw=note.get("raw","")
+        match=re.fullmatch(r"([A-Za-zÀ-ž一-鿿][A-Za-zÀ-ž一-鿿-]*)\s*[\(（]\s*(\d{4})\s*[\)）]",raw)
+        if note["type"]!="author_year_requires_review" or not match:
+            remaining.append(note)
+            continue
+        name, year=match.groups()
+        candidates=by_name[normalized_text(name),year]
+        line=lines[note["line"]-1]
+        prefix=line[:note["column"]-1].rstrip()
+        if re.search(r"(?:\band|&|及|与|和|、)$",prefix,re.I) and not prefix.endswith((")","）")):
+            remaining.append(note)
+            continue
+        if (not candidates and name[:1] in {"和","与","及"} and len(name)>=3
+                and prefix.endswith((")","）"))):
+            candidates=by_name[normalized_text(name[1:]),year]
+            raw=raw[1:]
+        if (len(candidates)!=1 or len(candidates[0]["authors"])!=1
+                or len(index[candidates[0]["input_id"]])!=1):
+            note["candidate_record_ids"]=[r["record_id"] for r in candidates]
+            remaining.append(note)
+            continue
+        start=note["column"]-1+len(note["raw"])-len(raw)
+        if line[start:start+len(raw)]!=raw:
+            remaining.append(note)
+            continue
+        points.append(dict(source=source,line=note["line"],column=start+1,raw=raw,
+                           section=note["section"],style="author_year",keys=[candidates[0]["input_id"]],
+                           basis="unique_single_author_year_in_supplied_library"))
+    points.sort(key=lambda c:(c["line"],c["column"]))
+    return remaining
+
+
 def inspect_command(args):
     if any(same_path(args.out, p) for p in args.manuscript + args.library):
         raise ValueError("Refusing to overwrite input")
@@ -44,6 +86,8 @@ def inspect_command(args):
         try:
             text = read_text(name)
             points, refs, protected, notes = scan(text, name)
+            if args.style=="other":
+                notes=narrative_citations(text,name,points,notes,records,key_index)
             inputs.append(dict(role="manuscript", path=name, sha256=sha256_file(name),
                                citations=len(points), reference_labels=len(refs)))
         except (OSError, UnicodeError) as exc:

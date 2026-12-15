@@ -652,6 +652,8 @@ def duplicate_candidates(records):
             by_identifier["pmid", record["pmid"]].append(record)
         if re.fullmatch(r"(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?", record["arxiv"], re.I):
             by_identifier["arxiv", record["arxiv"].lower()].append(record)
+            base = re.sub(r"v\d+$", "", record["arxiv"].lower())
+            by_identifier["arxiv_base", base].append(record)
         if record["normalized_title"]:
             by_title[record["normalized_title"]].append(record)
         if record["normalized_authors"] and record["year"]:
@@ -671,6 +673,8 @@ def duplicate_candidates(records):
     for group in by_title.values():
         cluster(group, "exact_normalized_title")
     for (kind, _), group in by_identifier.items():
+        if kind == "arxiv_base" and len({r["arxiv"].lower() for r in group}) == 1:
+            continue
         cluster(group, "shared_" + kind)
     for group_key, group in by_author_year.items():
         if len({r["normalized_title"] for r in group}) < 2:
